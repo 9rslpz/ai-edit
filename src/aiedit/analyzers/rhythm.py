@@ -4,7 +4,7 @@ import sqlite3
 
 import numpy as np
 
-from .. import config
+from .. import config, models_registry
 from ..media import Media, read_audio16k
 from ..vram import models
 from .base import Analyzer
@@ -49,12 +49,18 @@ class Beats(Analyzer):
     needs_vram_mb = 500
     depends_on = ["audio16k"]
 
+    def cache_version(self, media: Media) -> str:
+        spec = models_registry.active_spec("beats")
+        fp = spec.cache_fingerprint if spec else config.BEAT_CKPT
+        return f"{self.version}:{fp}"
+
     def skip_reason(self, media: Media) -> str | None:
         return None if media.audio_tracks else "в файле нет аудио"
 
     def run(self, media: Media, db: sqlite3.Connection, low_memory: bool = False) -> None:
         signal = read_audio16k(media.dir)
-        tracker = models.get("beat_this", load_beat_this)
+        spec = models_registry.active_spec("beats")
+        tracker = models.get(spec.id if spec else "beat_this", load_beat_this, slot="beats", caller="pipeline")
         beats, downbeats = tracker(signal, SR) if len(signal) > SR else (np.zeros(0), np.zeros(0))
         rows = beat_rows(beats, downbeats)
         with db:

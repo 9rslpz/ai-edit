@@ -13,10 +13,11 @@ from pathlib import Path
 
 import numpy as np
 
-from . import cards, config, labels, queries, scoring, semantic, snap, sound, speech
+from . import cards, config, labels, llm_router, models_registry, queries, scoring, semantic, settings as settings_mod, snap, sound, speech
 from . import plan as planlib
 from .analyzers import STAGES, embed
-from .media import media_dir, run_tool
+from .llm_client import llm_client
+from .media import media_dir, quick_hash, run_tool
 from .vram import models
 
 MEDIA_ID_RE = re.compile(r"^m[0-9a-f]{10}$")
@@ -50,19 +51,112 @@ def job_view(con: sqlite3.Connection, job: sqlite3.Row, media: sqlite3.Row | Non
             "remaining": remaining, "errors": [f"{s['stage']}: {s['error']}" for s in stages if s["status"] == "error"]}
 
 
+def _media_tags(con: sqlite3.Connection, media_id: str) -> list[dict]:
+    try:
+        rows = con.execute(
+            "SELECT t.id, t.name, t.color FROM tags t JOIN media_tags mt ON mt.tag_id = t.id "
+            "WHERE mt.media_id=? ORDER BY t.name COLLATE NOCASE",
+            (media_id,),
+        ).fetchall()
+        return [{"id": r["id"], "name": r["name"], "color": r["color"]} for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+def media_stale_stages(con: sqlite3.Connection, media_id: str) -> list[str]:
+    """Стадии, посчитанные другой моделью (отличается cache_fingerprint от текущего ModelRegistry)."""
+    stage_slot = {
+        "vad": "vad",
+        "asr": "asr_ru",
+        "shots": "shots_primary",
+        "embed": "embed",
+        "audio_events": "audio_events",
+        "beats": "beats",
+        "objects": "objects",
+    }
+    stale: list[str] = []
+    try:
+        rows = con.execute("SELECT stage, cache_fingerprint FROM media_stage_meta WHERE media_id=?", (media_id,)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    for r in rows:
+        slot = stage_slot.get(r["stage"])
+        if not slot:
+            continue
+        spec = models_registry.active_spec(slot)  # type: ignore[arg-type]
+        if spec and r["cache_fingerprint"] != spec.cache_fingerprint:
+            stale.append(r["stage"])
+    return stale
+
+
+def _calc_derived_bytes(media_id: str) -> int:
+    d = config.DATA_DIR / media_id
+    return _dir_size(d) if d.is_dir() else 0
+
+
 def media_item(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
     job = con.execute("SELECT * FROM jobs WHERE media_id=? ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
     shots = con.execute("SELECT COUNT(*) FROM shots WHERE media_id=?", (row["id"],)).fetchone()[0]
     d = row["duration"] or 0.0
+    keys = row.keys()
+    status = row["status"] if "status" in keys else "active"
+    notes = row["notes"] if "notes" in keys else ""
+    derived = row["derived_bytes"] if "derived_bytes" in keys else 0
     return {"id": row["id"], "name": media_name(row), "path": row["path"], "duration": d, "width": row["width"],
             "height": row["height"], "fps": row["fps"], "vfr": bool(row["is_vfr"]), "audio": bool(row["audio_tracks"]),
             "language": row["language"], "created_at": row["created_at"], "shots": shots or None,
+            "status": status, "notes": notes, "tags": _media_tags(con, row["id"]),
+            "derived_bytes": derived, "stale_stages": media_stale_stages(con, row["id"]),
             "job": job_view(con, job, row) if job else None, "ready": bool(job and job["status"] in DONE_STATUSES),
             "exists": Path(row["path"]).exists(), "thumb": f"/api/media/{row['id']}/frame?t={min(d * 0.1, 2.0):.2f}&w=160" if row["width"] else None}
 
 
 def media_list(con: sqlite3.Connection) -> list[dict]:
     return [media_item(con, r) for r in con.execute("SELECT * FROM media ORDER BY updated_at DESC")]
+
+
+def library_list(
+    con: sqlite3.Connection,
+    *,
+    q: str = "",
+    tag: str | None = None,
+    collection_id: int | None = None,
+    status: str | None = None,
+    lang: str | None = None,
+    stale_only: bool = False,
+    sort: str | None = None,
+) -> list[dict]:
+    """Расширенный список библиотеки с фильтрами, тегами, коллекциями и сортировкой."""
+    items = media_list(con)
+    ql = (q or "").strip().lower()
+    if ql:
+        items = [m for m in items if ql in m["name"].lower() or ql in (m.get("notes") or "").lower()]
+    if status and status != "all":
+        if status == "missing":
+            items = [m for m in items if not m["exists"]]
+        else:
+            items = [m for m in items if m.get("status") == status]
+    if lang and lang != "all":
+        items = [m for m in items if m.get("language") == lang]
+    if tag:
+        tl = tag.strip().lower()
+        items = [m for m in items if any(t["name"].lower() == tl for t in m.get("tags", []))]
+    if collection_id is not None:
+        mids = {r[0] for r in con.execute("SELECT media_id FROM collection_media WHERE collection_id=?", (collection_id,))}
+        items = [m for m in items if m["id"] in mids]
+    if stale_only:
+        items = [m for m in items if m.get("stale_stages")]
+
+    sort_key = sort or settings_mod.get_settings().library.default_sort
+    if sort_key == "name_asc":
+        items.sort(key=lambda m: m["name"].lower())
+    elif sort_key == "duration_desc":
+        items.sort(key=lambda m: -(m["duration"] or 0.0))
+    elif sort_key == "created_desc":
+        items.sort(key=lambda m: -(m["created_at"] or 0.0))
+    elif sort_key == "size_desc":
+        items.sort(key=lambda m: -(m.get("derived_bytes") or 0))
+    return items
 
 
 def _has(con, media_id: str, stage: str) -> bool:
@@ -235,15 +329,18 @@ def search_frames(con: sqlite3.Connection, query: str, media_id: str | None, top
             raise ValueError("У этого видео ещё нет разметки смысла кадров. Дождитесь конца анализа.")
     elif not con.execute("SELECT 1 FROM shot_frames LIMIT 1").fetchone():
         raise ValueError("Ни одно видео ещё не размечено. Добавьте видео и дождитесь анализа.")
-    model, processor = models.get("siglip2", embed.load_siglip)
+    spec = models_registry.active_spec("embed")
+    space_id = spec.space_id if spec and spec.space_id else "siglip2-so400m-384"
+    weak_cos = settings_mod.get_settings().analysis.semantic_weak_cos
+    model, processor = models.get(spec.id if spec else "siglip2", embed.load_siglip, slot="embed", caller="search")
     vec = embed.encode_text(model, processor, [embed.query_text(q)])[0]
     cache: dict = {}
     out = []
-    for h in semantic.search(con, vec, media_id, max(1, min(top_k, 60))):
+    for h in semantic.search(con, vec, media_id, max(1, min(top_k, 60)), space_id=space_id):
         shot = con.execute("SELECT * FROM shots WHERE media_id=? AND idx=?", (h.media_id, h.shot_idx)).fetchone()
         out.append(_hit(con, "frame", h.media_id, shot, shot["start"], shot["end"], score=h.cos, score_text=f"сходство {h.cos:.3f}",
                         frame_time=h.time, title=f"{cards.shot_id(h.shot_idx)}", media_cache=cache,
-                        extra={"weak": h.cos < config.SEMANTIC_WEAK_COS}))
+                        extra={"weak": h.cos < weak_cos}))
     return out
 
 
@@ -658,4 +755,273 @@ def system_info() -> dict:
     return {"gpu": gpu, "disk_data": usage(config.DATA_DIR), "disk_models": usage(config.MODELS_DIR),
             "data_dir": str(config.DATA_DIR.resolve()), "export_dir": str(config.EXPORT_DIR), "models_dir": str(config.MODELS_DIR),
             "models": [{"name": n, "ok": p.exists(), "size": _dir_size(p) if p.is_dir() else (p.stat().st_size if p.exists() else 0)} for n, p in checks.items()],
-            "cache_bytes": _cache_bytes(), "ffmpeg": bool(config.FFMPEG)}
+            "cache_bytes": _cache_bytes(), "ffmpeg": bool(config.FFMPEG),
+            "vram": models.status(), "llm": llm_client.status()}
+
+
+# ---------- расширенный контроль библиотеки (Фаза 2) ----------
+
+def media_update(con: sqlite3.Connection, media_id: str, *, notes: str | None = None,
+                 status: str | None = None, language: str | None = None) -> dict:
+    row = _media(con, media_id)
+    updates: dict = {}
+    invalidated: list[str] = []
+    if notes is not None:
+        updates["notes"] = str(notes)[:4000]
+    if status is not None:
+        if status not in ("active", "archived"):
+            raise ValueError("Статус должен быть active или archived.")
+        updates["status"] = status
+    if language is not None:
+        if language not in config.LANGUAGES:
+            raise ValueError(f"Язык должен быть одним из: {', '.join(config.LANGUAGES)}.")
+        if language != row["language"]:
+            updates["language"] = language
+            invalidated.append("asr")
+    if updates:
+        updates["updated_at"] = time.time()
+        cols = ", ".join(f"{k}=?" for k in updates)
+        with con:
+            con.execute(f"UPDATE media SET {cols} WHERE id=?", (*updates.values(), media_id))
+            if "asr" in invalidated:
+                con.execute("DELETE FROM stage_cache WHERE media_id=? AND stage='asr'", (media_id,))
+    return {"item": media_item(con, _media(con, media_id)), "invalidated_stages": invalidated}
+
+
+def media_relink(con: sqlite3.Connection, media_id: str, new_path: str, force: bool = False) -> dict:
+    """Перепривязать перемещённый исходник по hash без пересчёта индекса."""
+    row = _media(con, media_id)
+    p = Path(new_path.strip().strip('"').strip("'")).expanduser()
+    if not p.is_file():
+        raise ValueError(f"Файл не найден: {p}")
+    p = p.resolve()
+    new_hash = quick_hash(p)
+    matched = (new_hash == row["hash"])
+    if not matched and not force:
+        raise ValueError("Хеш файла не совпадает с индексом. Если вы уверены, что это тот же файл, включите принудительную привязку.")
+    with con:
+        con.execute("UPDATE media SET path=?, file_size=?, updated_at=? WHERE id=?", (str(p), p.stat().st_size, time.time(), media_id))
+    return {"item": media_item(con, _media(con, media_id)), "hash_matched": matched}
+
+
+def media_disk_usage(con: sqlite3.Connection, media_id: str) -> dict:
+    """Разбивка размера производных файлов data/<media_id>/ на диске."""
+    _media(con, media_id)
+    d = config.DATA_DIR / media_id
+    parts: list[dict] = []
+    total = 0
+    if d.is_dir():
+        for entry in sorted(d.iterdir()):
+            sz = _dir_size(entry) if entry.is_dir() else entry.stat().st_size
+            total += sz
+            parts.append({"name": entry.name, "size": sz, "is_dir": entry.is_dir()})
+    with con:
+        con.execute("UPDATE media SET derived_bytes=? WHERE id=?", (total, media_id))
+    return {"media_id": media_id, "total_bytes": total, "parts": parts}
+
+
+def missing_stages_for(con: sqlite3.Connection, media_id: str) -> set[str]:
+    """Стадии, которых нет в stage_cache или которые устарели после смены модели."""
+    have = {r[0] for r in con.execute("SELECT stage FROM stage_cache WHERE media_id=?", (media_id,))}
+    stale = set(media_stale_stages(con, media_id))
+    return {s.name for s in STAGES if s.name not in have or s.name in stale}
+
+
+def tags_list(con: sqlite3.Connection) -> list[dict]:
+    rows = con.execute(
+        "SELECT t.id, t.name, t.color, COUNT(mt.media_id) AS count "
+        "FROM tags t LEFT JOIN media_tags mt ON mt.tag_id = t.id "
+        "GROUP BY t.id ORDER BY t.name COLLATE NOCASE"
+    ).fetchall()
+    return [{"id": r["id"], "name": r["name"], "color": r["color"], "count": r["count"]} for r in rows]
+
+
+def tag_create(con: sqlite3.Connection, name: str, color: str = "#4d7cff") -> dict:
+    nm = name.strip()[:40]
+    if not nm:
+        raise ValueError("Введите название тега.")
+    with con:
+        con.execute("INSERT OR IGNORE INTO tags(name, color) VALUES (?, ?)", (nm, color or "#4d7cff"))
+    r = con.execute("SELECT id, name, color FROM tags WHERE name=? COLLATE NOCASE", (nm,)).fetchone()
+    return {"id": r["id"], "name": r["name"], "color": r["color"]}
+
+
+def tag_delete(con: sqlite3.Connection, tag_id: int) -> None:
+    with con:
+        con.execute("DELETE FROM tags WHERE id=?", (tag_id,))
+
+
+def media_tag_set(con: sqlite3.Connection, media_id: str, tag_name: str, attach: bool = True) -> list[dict]:
+    _media(con, media_id)
+    if attach:
+        t = tag_create(con, tag_name)
+        with con:
+            con.execute("INSERT OR IGNORE INTO media_tags(media_id, tag_id) VALUES (?, ?)", (media_id, t["id"]))
+    else:
+        r = con.execute("SELECT id FROM tags WHERE name=? COLLATE NOCASE", (tag_name.strip(),)).fetchone()
+        if r:
+            with con:
+                con.execute("DELETE FROM media_tags WHERE media_id=? AND tag_id=?", (media_id, r["id"]))
+    return _media_tags(con, media_id)
+
+
+def collections_list(con: sqlite3.Connection) -> list[dict]:
+    rows = con.execute(
+        "SELECT c.id, c.name, c.description, c.created_at, COUNT(cm.media_id) AS count "
+        "FROM collections c LEFT JOIN collection_media cm ON cm.collection_id = c.id "
+        "GROUP BY c.id ORDER BY c.name COLLATE NOCASE"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def collection_create(con: sqlite3.Connection, name: str, description: str = "") -> dict:
+    nm = name.strip()[:80]
+    if not nm:
+        raise ValueError("Введите название коллекции.")
+    with con:
+        cid = con.execute(
+            "INSERT INTO collections(name, description, created_at) VALUES (?, ?, ?)",
+            (nm, description.strip()[:300], time.time()),
+        ).lastrowid
+    r = con.execute("SELECT * FROM collections WHERE id=?", (cid,)).fetchone()
+    return dict(r)
+
+
+def collection_delete(con: sqlite3.Connection, collection_id: int) -> None:
+    with con:
+        con.execute("DELETE FROM collections WHERE id=?", (collection_id,))
+
+
+def collection_set_media(con: sqlite3.Connection, collection_id: int, media_id: str, attach: bool = True) -> None:
+    _media(con, media_id)
+    with con:
+        if attach:
+            con.execute("INSERT OR IGNORE INTO collection_media(collection_id, media_id) VALUES (?, ?)", (collection_id, media_id))
+        else:
+            con.execute("DELETE FROM collection_media WHERE collection_id=? AND media_id=?", (collection_id, media_id))
+
+
+def media_batch(con: sqlite3.Connection, pipeline, media_ids: list[str], action: str, *,
+                only_stages: list[str] | None = None, missing_only: bool = False,
+                tag: str | None = None, priority: int = 0) -> dict:
+    """Массовые операции над библиотекой: delete, clear_cache, recompute, archive, unarchive, tag_add, tag_remove."""
+    ids = [m for m in dict.fromkeys(media_ids) if MEDIA_ID_RE.match(m)]
+    if not ids:
+        raise ValueError("Не выбрано ни одного корректного видео.")
+    done = 0
+    freed = 0
+    jobs: list[int] = []
+    for mid in ids:
+        if action == "delete":
+            freed += purge_media(con, mid)
+            done += 1
+        elif action == "clear_cache":
+            freed += clear_cache(mid)
+            done += 1
+        elif action == "archive":
+            media_update(con, mid, status="archived")
+            done += 1
+        elif action == "unarchive":
+            media_update(con, mid, status="active")
+            done += 1
+        elif action == "tag_add" and tag:
+            media_tag_set(con, mid, tag, attach=True)
+            done += 1
+        elif action == "tag_remove" and tag:
+            media_tag_set(con, mid, tag, attach=False)
+            done += 1
+        elif action == "recompute":
+            stages = set(only_stages) if only_stages else (missing_stages_for(con, mid) if missing_only else None)
+            if missing_only and not stages:
+                continue
+            jobs.append(pipeline.submit(con, mid, force=(not missing_only), only_stages=stages, priority=priority))
+            done += 1
+        else:
+            raise ValueError(f"Неизвестное массовое действие: {action}")
+    return {"ok": True, "action": action, "count": done, "freed": freed, "job_ids": jobs}
+
+
+# ---------- модели и хот-свап (Фаза 3) ----------
+
+def models_overview() -> dict:
+    reg = models_registry.registry_view()
+    s = settings_mod.get_settings()
+    nvme = Path(s.general.models_dir_nvme)
+    hdd = Path(s.general.models_dir_hdd)
+    def disk_free(p: Path) -> int:
+        pr = p
+        while not pr.exists() and pr.parent != pr:
+            pr = pr.parent
+        return shutil.disk_usage(pr).free
+    reg["vram"] = models.status()
+    reg["disk"] = {
+        "nvme_dir": str(nvme),
+        "nvme_free": disk_free(nvme),
+        "hdd_dir": str(hdd),
+        "hdd_free": disk_free(hdd),
+    }
+    return reg
+
+
+def model_select(con: sqlite3.Connection, slot: str, model_id: str, on_change: str = "mark_stale",
+                 pipeline=None) -> dict:
+    """Горячее переключение модели в слоте с выгрузкой старой из VRAM."""
+    spec = models_registry.get_spec(model_id)
+    if spec is None or spec.slot != slot:
+        raise ValueError(f"Модель {model_id!r} не найдена для слота {slot!r}.")
+    if slot == "llm":
+        res = settings_mod.update_settings({"llm": {"model_id": model_id}})
+        models.release(only_slot="llm")
+        return {"ok": True, "slot": slot, "model_id": model_id, "reloaded_slots": res["reloaded_slots"], "job_ids": []}
+
+    res = settings_mod.update_settings({"models": {"preset": "custom", "slots": {slot: model_id}}})
+    models.release(only_slot=slot)
+    if slot == "embed":
+        semantic.clear_cache()
+
+    jobs: list[int] = []
+    if on_change == "recompute_all" and pipeline is not None and spec.stage:
+        for r in con.execute("SELECT id FROM media"):
+            jobs.append(pipeline.submit(con, r["id"], force=True, only_stages={spec.stage}))
+    return {
+        "ok": True,
+        "slot": slot,
+        "model_id": model_id,
+        "on_change": on_change,
+        "reloaded_slots": res["reloaded_slots"],
+        "job_ids": jobs,
+    }
+
+
+def model_apply_preset(preset: str) -> dict:
+    if preset not in models_registry.PRESETS:
+        raise ValueError(f"Неизвестный пресет: {preset}")
+    slots_patch = models_registry.PRESETS[preset]
+    res = settings_mod.update_settings({"models": {"preset": preset, "slots": slots_patch}})
+    for sl in res["reloaded_slots"]:
+        models.release(only_slot=sl)
+    if "embed" in res["reloaded_slots"]:
+        semantic.clear_cache()
+    return {"ok": True, "preset": preset, "reloaded_slots": res["reloaded_slots"]}
+
+
+def smart_search(con: sqlite3.Connection, query: str, media_id: str | None, top_k: int = 12,
+                 min_prob: float = 0.4) -> dict:
+    """Поиск через LLMRouter (с безопасным fallback на обычный поиск по смыслу кадров)."""
+    plan = llm_router.route_search(query)
+    items: list[dict] = []
+    for call in plan["calls"]:
+        kind, cq = call["kind"], call["query"]
+        try:
+            if kind == "frame":
+                exp = llm_router.expand_frame_query(cq)
+                items.extend(search_frames(con, exp["expanded"], media_id, top_k))
+            elif kind == "speech":
+                items.extend(search_speech(con, cq, media_id, top_k))
+            elif kind == "sound":
+                items.extend(search_sound(con, cq, media_id, min_prob, top_k))
+            elif kind == "object":
+                items.extend(search_objects(con, cq, media_id, top_k))
+        except ValueError:
+            pass
+    return {"items": items[:max(1, min(top_k * 2, 60))], "route": plan}

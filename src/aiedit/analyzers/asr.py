@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .. import config
+from .. import config, models_registry, settings as settings_mod
 from ..media import Media, read_audio16k
 from ..vram import models
 from .base import Analyzer
@@ -107,7 +107,10 @@ class Asr(Analyzer):
     depends_on = ["vad"]
 
     def cache_version(self, media: Media) -> str:
-        return f"{self.version}:{media.language}"
+        ru = models_registry.active_spec("asr_ru")
+        other = models_registry.active_spec("asr_other")
+        lid = models_registry.active_spec("langid")
+        return f"{self.version}:{media.language}:{ru.cache_fingerprint if ru else 'ru'}:{other.cache_fingerprint if other else 'other'}:{lid.cache_fingerprint if lid else 'lid'}"
 
     def skip_reason(self, media: Media) -> str | None:
         return None if media.audio_tracks else "в файле нет аудио"
@@ -121,13 +124,23 @@ class Asr(Analyzer):
         waves = [audio[int(c.a * SR):int(c.b * SR)] for c in chunks]
         langs = self._languages(media.language, waves)
 
+        s = settings_mod.get_settings()
         results = {}
-        batch = 1 if low_memory else config.ASR_BATCH
-        for key, name in config.ASR_MODELS.items():
+        batch = 1 if low_memory else s.analysis.asr_batch
+        for key, slot_name in (("ru", "asr_ru"), ("other", "asr_other")):
+            spec = models_registry.active_spec(slot_name)
+            name = spec.source if spec else config.ASR_MODELS[key]
+            quant = spec.quant if (spec and spec.quant and spec.quant != "fp32") else config.ASR_QUANTIZATION
             idx = [i for i, (lang, _) in enumerate(langs) if (lang == "ru") == (key == "ru")]
             if not idx:
                 continue
-            model = models.get(name, lambda name=name: self._load(name))
+            model_key = spec.id if spec else name
+            model = models.get(
+                model_key,
+                lambda name=name, quant=quant, prov=s.analysis.onnx_providers: self._load(name, quant, prov),
+                slot=slot_name,
+                caller="pipeline",
+            )
             for k in range(0, len(idx), batch):
                 part = idx[k:k + batch]
                 for i, r in zip(part, model.recognize([waves[i] for i in part], sample_rate=SR)):
@@ -151,14 +164,17 @@ class Asr(Analyzer):
                            "VALUES (?, ?, ?, ?, ?, ?, ?)", rows_words)
 
     @staticmethod
-    def _load(name: str):
+    def _load(name: str, quantization: str | None = None, providers: list[str] | None = None):
         import onnx_asr
         import onnxruntime as ort
         import torch  # noqa: F401  onnxruntime берёт CUDA/cuDNN DLL из torch
 
         ort.set_default_logger_severity(3)  # без предупреждений про Memcpy-узлы, они безвредны
-        return onnx_asr.load_model(name, quantization=config.ASR_QUANTIZATION,
-                                   providers=config.ONNX_PROVIDERS).with_timestamps()
+        return onnx_asr.load_model(
+            name,
+            quantization=quantization if quantization is not None else config.ASR_QUANTIZATION,
+            providers=providers or config.ONNX_PROVIDERS,
+        ).with_timestamps()
 
     @staticmethod
     def _languages(setting: str, waves: list[np.ndarray]) -> list[tuple[str, float | None]]:
@@ -166,8 +182,14 @@ class Asr(Analyzer):
             return [(setting, None)] * len(waves)
         from faster_whisper import WhisperModel
 
-        wm = models.get("whisper-langid",
-                        lambda: WhisperModel(config.LANGID_MODEL, device="cpu", compute_type="int8"))
+        lid_spec = models_registry.active_spec("langid")
+        lid_model = lid_spec.source if lid_spec else config.LANGID_MODEL
+        wm = models.get(
+            lid_spec.id if lid_spec else "whisper-langid",
+            lambda: WhisperModel(lid_model, device="cpu", compute_type="int8"),
+            slot="langid",
+            caller="pipeline",
+        )
         detected: list[tuple[str, float] | None] = []
         for w in waves:
             if len(w) < config.LANGID_MIN_S * SR:

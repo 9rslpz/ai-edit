@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .. import config
+from .. import config, models_registry, settings as settings_mod
 from ..media import Media, iter_video_frames
 from ..vram import models
 from .base import Analyzer
@@ -30,7 +30,9 @@ class Track:
 def load_yolo():
     from ultralytics import YOLO
 
-    return YOLO(str(config.YOLO_WEIGHTS))
+    spec = models_registry.active_spec("objects")
+    path = models_registry.resolve_local_path(spec) if spec else config.YOLO_WEIGHTS
+    return YOLO(str(path or config.YOLO_WEIGHTS))
 
 
 def summarize(frames: list[tuple[float, list[tuple[str, float, float, int | None]]]], shot_idx: int,
@@ -83,16 +85,21 @@ class Objects(Analyzer):
     depends_on = ["proxy", "shots"]
 
     def cache_version(self, media: Media) -> str:
-        return f"{self.version}:{config.YOLO_CONF}:{config.OBJECT_MIN_AREA}"
+        s = settings_mod.get_settings()
+        spec = models_registry.active_spec("objects")
+        fp = spec.cache_fingerprint if spec else "yolo26m"
+        return f"{self.version}:{fp}:{s.analysis.object_conf}:{s.analysis.object_min_area}"
 
     def skip_reason(self, media: Media) -> str | None:
         return None if media.width else "в файле нет видео"
 
     def run(self, media: Media, db: sqlite3.Connection, low_memory: bool = False) -> None:
+        s = settings_mod.get_settings()
+        spec = models_registry.active_spec("objects")
         shots = db.execute("SELECT idx, start, end FROM shots WHERE media_id=? ORDER BY idx", (media.id,)).fetchall()
-        starts = [s["start"] for s in shots]
-        model = models.get("yolo26", load_yolo)
-        imgsz = 480 if low_memory else config.YOLO_IMGSZ
+        starts = [sh["start"] for sh in shots]
+        model = models.get(spec.id if spec else "yolo26", load_yolo, slot="objects", caller="pipeline")
+        imgsz = 480 if low_memory else s.analysis.yolo_imgsz
 
         track_rows, summary_rows = [], []
         next_id = 1

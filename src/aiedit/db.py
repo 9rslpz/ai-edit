@@ -223,6 +223,45 @@ MIGRATIONS = [
     );
     CREATE INDEX motion_flow_media ON motion_flow(media_id, time);
     """,
+    # v10: контроль библиотеки (статус, заметки, размер файла/производных, теги, коллекции, метаданные моделей по стадиям)
+    """
+    ALTER TABLE media ADD COLUMN status TEXT NOT NULL DEFAULT 'active';
+    ALTER TABLE media ADD COLUMN notes TEXT NOT NULL DEFAULT '';
+    ALTER TABLE media ADD COLUMN file_size INTEGER;
+    ALTER TABLE media ADD COLUMN derived_bytes INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE tags (
+        id    INTEGER PRIMARY KEY AUTOINCREMENT,
+        name  TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        color TEXT NOT NULL DEFAULT '#4d7cff'
+    );
+    CREATE TABLE media_tags (
+        media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+        tag_id   INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+        PRIMARY KEY (media_id, tag_id)
+    );
+    CREATE TABLE collections (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        name        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        description TEXT NOT NULL DEFAULT '',
+        created_at  REAL NOT NULL
+    );
+    CREATE TABLE collection_media (
+        collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+        media_id      TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+        sort_order    INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (collection_id, media_id)
+    );
+    CREATE TABLE media_stage_meta (
+        media_id          TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+        stage             TEXT NOT NULL,
+        model_id          TEXT NOT NULL,
+        cache_fingerprint TEXT NOT NULL,
+        updated_at        REAL NOT NULL,
+        PRIMARY KEY (media_id, stage)
+    );
+    CREATE INDEX idx_media_status ON media(status);
+    """,
 ]
 
 

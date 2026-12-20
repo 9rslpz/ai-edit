@@ -1,15 +1,27 @@
 // Боковая панель: имя, добавление видео, библиотека, монтажи, состояние системы.
 
-import { del, get } from "./api.js";
-import { S, on, emit, select, fail, openPlan, newPlan, loadPlans, saveUi } from "./state.js";
+import { del, get, post } from "./api.js";
+import { S, on, emit, select, fail, toast, openPlan, newPlan, loadPlans, saveUi } from "./state.js";
 import { h, clear, icon, fmtDur, plural, meter } from "./util.js";
 import { openAddModal, openSettings, confirmBox } from "./modals.js";
 
 export function mountSidebar(root) {
-  let filter = "";
+  let filter = "", statusFilter = "all", sortBy = "updated_desc", queue = null;
   const list = h("div", { class: "side-scroll" });
-  const sysBtn = h("button", { class: "sys", onClick: openSettings, title: "Состояние системы и настройки" }, h("b", {}, "Система"), h("span", {}, "загрузка…"));
+  const queueBox = h("div");
+  const sysBtn = h("button", { class: "sys", onClick: () => openSettings("general"), title: "Настройки, модели и состояние системы" }, h("b", {}, "Настройки и система"), h("span", {}, "загрузка…"));
   const search = h("input", { class: "input", placeholder: "Поиск по библиотеке", "aria-label": "Поиск по библиотеке", onInput: (e) => { filter = e.target.value.trim().toLowerCase(); render(); } });
+  const statusSel = h("select", { class: "select input-sm", "aria-label": "Фильтр статуса", onChange: (e) => { statusFilter = e.target.value; render(); } },
+    h("option", { value: "all" }, "Все видео"),
+    h("option", { value: "active" }, "Активные"),
+    h("option", { value: "archived" }, "Архив"),
+    h("option", { value: "missing" }, "Нет файла"),
+    h("option", { value: "stale" }, "Устарели"));
+  const sortSel = h("select", { class: "select input-sm", "aria-label": "Сортировка", onChange: (e) => { sortBy = e.target.value; render(); } },
+    h("option", { value: "updated_desc" }, "Свежие"),
+    h("option", { value: "name_asc" }, "По имени"),
+    h("option", { value: "duration_desc" }, "По длине"),
+    h("option", { value: "size_desc" }, "По размеру"));
 
   clear(root,
     h("div", { class: "brand" },
@@ -18,6 +30,8 @@ export function mountSidebar(root) {
     h("div", { class: "side-actions" },
       h("button", { class: "btn btn-primary", onClick: () => openAddModal() }, icon("plus", 16), "Добавить видео"),
       h("div", { class: "side-search" }, icon("search", 15), search)),
+    h("div", { class: "side-filters" }, statusSel, sortSel),
+    queueBox,
     list,
     h("div", { class: "side-foot" }, sysBtn));
 
@@ -56,11 +70,33 @@ export function mountSidebar(root) {
           try { await del(`/api/plans/${p.id}`); if (S.plan?.id === p.id) S.plan = null; await loadPlans(); emit("plan"); } catch (err) { fail(err); } } }, icon("trash", 14))));
   }
 
+  function renderQueue() {
+    if (!queue || (!queue.items?.length && !queue.paused)) { clear(queueBox); return; }
+    const active = queue.items.find((x) => x.status === "running") || queue.items[0];
+    clear(queueBox, h("div", { class: "queue-bar" },
+      queue.paused ? icon("pause", 13) : meter(),
+      h("span", { class: "grow trunc" }, queue.paused ? "Очередь на паузе" : `Очередь: ${queue.items.length}${active?.stage ? ` · ${active.stage}` : ""}`),
+      h("button", { class: "btn btn-icon btn-sm btn-ghost", title: queue.paused ? "Продолжить" : "Пауза",
+        onClick: async () => { try { await post(queue.paused ? "/api/queue/resume" : "/api/queue/pause", {}); await pollQueue(); } catch (e) { fail(e); } } }, icon(queue.paused ? "play" : "pause", 12)),
+      active && h("button", { class: "btn btn-icon btn-sm btn-ghost btn-danger", title: "Отменить текущее задание",
+        onClick: async () => { try { await post(`/api/queue/${active.job_id}/cancel`, {}); toast("Запрос на отмену отправлен"); await pollQueue(); } catch (e) { fail(e); } } }, icon("close", 12))));
+  }
+
+  async function pollQueue() {
+    try { queue = await get("/api/queue"); renderQueue(); } catch { /* не критично */ }
+  }
+
   let lastSig = "";
   function render() {
-    const items = S.media.filter((m) => !filter || m.name.toLowerCase().includes(filter));
+    let items = S.media.filter((m) => !filter || m.name.toLowerCase().includes(filter) || (m.notes || "").toLowerCase().includes(filter));
+    if (statusFilter === "missing") items = items.filter((m) => !m.exists);
+    else if (statusFilter === "stale") items = items.filter((m) => (m.stale_stages || []).length > 0);
+    else if (statusFilter !== "all") items = items.filter((m) => (m.status || "active") === statusFilter);
+    if (sortBy === "name_asc") items = [...items].sort((a, b) => a.name.localeCompare(b.name));
+    else if (sortBy === "duration_desc") items = [...items].sort((a, b) => (b.duration || 0) - (a.duration || 0));
+    else if (sortBy === "size_desc") items = [...items].sort((a, b) => (b.derived_bytes || 0) - (a.derived_bytes || 0));
     // перерисовываем только если изменилось то, что видно: опрос каждые 1,5 с иначе съедал бы щелчки
-    const sig = JSON.stringify([items.map((m) => [m.id, m.name, m.shots, m.exists, m.job && [m.job.status, Math.round(m.job.progress * 100)]]), S.plans.map((p) => [p.id, p.name, p.clips]), S.sel, S.scope, S.plan?.id, filter]);
+    const sig = JSON.stringify([items.map((m) => [m.id, m.name, m.shots, m.exists, m.status, (m.stale_stages || []).length, m.job && [m.job.status, Math.round(m.job.progress * 100)]]), S.plans.map((p) => [p.id, p.name, p.clips]), S.sel, S.scope, S.plan?.id, filter, statusFilter, sortBy]);
     if (sig === lastSig) return;
     lastSig = sig;
     clear(list,
@@ -76,10 +112,10 @@ export function mountSidebar(root) {
       S.system = await get("/api/system");
       const g = S.system.gpu;
       clear(sysBtn, h("b", {}, g ? g.name.replace("NVIDIA GeForce ", "") : "Видеокарта не найдена"),
-        h("span", {}, g ? `свободно ${(g.vram_free / 2 ** 30).toFixed(1)} из ${(g.vram_total / 2 ** 30).toFixed(0)} ГБ` : "анализ пойдёт медленнее"));
+        h("span", {}, g ? `свободно ${(g.vram_free / 2 ** 30).toFixed(1)} из ${(g.vram_total / 2 ** 30).toFixed(0)} ГБ · настройки` : "настройки и модели"));
     } catch { /* не критично */ }
   }
 
-  on("media", render); on("plans", render); on("plan", render); on("sel", render); on("scope", render);
-  render(); sys(); setInterval(sys, 30000);
+  on("media", () => { render(); pollQueue(); }); on("plans", render); on("plan", render); on("sel", render); on("scope", render);
+  render(); sys(); pollQueue(); setInterval(sys, 30000); setInterval(pollQueue, 4000);
 }

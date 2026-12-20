@@ -10,7 +10,7 @@ import sqlite3
 
 import numpy as np
 
-from .. import config
+from .. import config, models_registry, semantic, settings as settings_mod
 from ..media import Media, frames_at
 from ..vram import models
 from .base import Analyzer
@@ -36,8 +36,10 @@ def load_siglip():
     import torch
     from transformers import AutoModel, AutoProcessor
 
-    model = AutoModel.from_pretrained(config.SIGLIP_REPO, dtype=torch.float16).to("cuda").eval()
-    return model, AutoProcessor.from_pretrained(config.SIGLIP_REPO)
+    spec = models_registry.active_spec("embed")
+    repo = spec.source if spec else config.SIGLIP_REPO
+    model = AutoModel.from_pretrained(repo, dtype=torch.float16).to("cuda").eval()
+    return model, AutoProcessor.from_pretrained(repo)
 
 
 def _features(out):
@@ -87,14 +89,22 @@ class Embed(Analyzer):
     needs_vram_mb = 2500
     depends_on = ["proxy", "shots"]
 
+    def cache_version(self, media: Media) -> str:
+        spec = models_registry.active_spec("embed")
+        fp = spec.cache_fingerprint if spec else config.SIGLIP_REPO
+        return f"{self.version}:{fp}"
+
     def skip_reason(self, media: Media) -> str | None:
         return None if media.width else "в файле нет видео"
 
     def run(self, media: Media, db: sqlite3.Connection, low_memory: bool = False) -> None:
+        s = settings_mod.get_settings()
+        spec = models_registry.active_spec("embed")
+        space_id = spec.space_id if spec and spec.space_id else "siglip2-so400m-384"
         shots = db.execute("SELECT idx, start, end FROM shots WHERE media_id=? ORDER BY idx", (media.id,)).fetchall()
-        plan = [(s["idx"], t) for s in shots for t in frame_times(s["start"], s["end"])]
-        model, processor = models.get("siglip2", load_siglip)
-        batch = 2 if low_memory else 16
+        plan = [(sh["idx"], t) for sh in shots for t in frame_times(sh["start"], sh["end"])]
+        model, processor = models.get(spec.id if spec else "siglip2", load_siglip, slot="embed", caller="pipeline")
+        batch = 2 if low_memory else s.analysis.embed_batch_size
 
         vecs: list[np.ndarray] = []
         pending: list[np.ndarray] = []
@@ -109,10 +119,18 @@ class Embed(Analyzer):
         if len(matrix) != len(plan):
             raise RuntimeError(f"кадров прочитано {len(matrix)}, ожидалось {len(plan)}")
 
-        out = media.dir / "embeddings.npy"
-        tmp = out.with_name("embeddings.part.npy")
+        out = semantic.embeddings_path(media.id, space_id=space_id, for_write=True)
+        tmp = out.with_suffix(".part.npy")
         np.save(tmp, matrix)
         tmp.replace(out)
+        # для обратной совместимости со старым кодом при базовой модели
+        if space_id == "siglip2-so400m-384":
+            legacy = media.dir / "embeddings.npy"
+            if not legacy.exists():
+                legacy_tmp = legacy.with_name("embeddings.part.npy")
+                np.save(legacy_tmp, matrix)
+                legacy_tmp.replace(legacy)
+        semantic.clear_cache(media.id)
         with db:
             db.execute("DELETE FROM shot_frames WHERE media_id=?", (media.id,))
             db.executemany("INSERT INTO shot_frames(media_id, shot_idx, time, row) VALUES (?,?,?,?)",

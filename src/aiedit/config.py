@@ -42,6 +42,12 @@ if os.environ.get("AIEDIT_ALLOW_DOWNLOAD") != "1":
 os.environ["YOLO_AUTOINSTALL"] = "False"
 os.environ["YOLO_OFFLINE"] = "1"
 
+# Динамические пользовательские настройки (ENV > data/settings.json > defaults)
+from . import settings as _settings_mod  # noqa: E402
+
+if os.environ.get("AIEDIT_ALLOW_DOWNLOAD") != "1":
+    _settings_mod.apply_runtime_env(_settings_mod.get_settings())
+
 # ffmpeg из tools/ имеет приоритет; добавляем его в PATH и для сторонних библиотек
 _ffmpeg_bin = TOOLS_DIR / "ffmpeg" / "bin"
 if _ffmpeg_bin.is_dir():

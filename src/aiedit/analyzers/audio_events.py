@@ -9,7 +9,7 @@ import sqlite3
 
 import numpy as np
 
-from .. import config
+from .. import config, models_registry, settings as settings_mod
 from ..media import Media, read_audio16k
 from ..vram import models
 from .base import Analyzer
@@ -70,26 +70,35 @@ class AudioEvents(Analyzer):
     version = "1"
     depends_on = ["audio16k"]
 
+    def cache_version(self, media: Media) -> str:
+        s = settings_mod.get_settings()
+        spec = models_registry.active_spec("audio_events")
+        fp = spec.cache_fingerprint if spec else "ced-base"
+        return f"{self.version}:{fp}:{s.analysis.audio_event_conf}"
+
     def skip_reason(self, media: Media) -> str | None:
         return None if media.audio_tracks else "в файле нет аудио"
 
     def run(self, media: Media, db: sqlite3.Connection, low_memory: bool = False) -> None:
+        s = settings_mod.get_settings()
+        spec = models_registry.active_spec("audio_events")
         audio = read_audio16k(media.dir)
-        sess, labels = models.get("ced", load_ced)
+        sess, labels = models.get(spec.id if spec else "ced", load_ced, slot="audio_events", caller="pipeline")
         win, hop = int(config.AUDIO_WIN_S * SR), int(config.AUDIO_HOP_S * SR)
         if len(audio) < win:                                    # короче окна: дополняем тишиной
             audio = np.pad(audio, (0, win - len(audio)))
         starts = window_starts(len(audio), win, hop)
 
+        min_prob = s.analysis.audio_event_conf
         window_hits = []
         bs = 8 if low_memory else 32
         for i in range(0, len(starts), bs):
             part = starts[i:i + bs]
-            p = probs(sess, np.stack([audio[s:s + win] for s in part]))
-            for s, row in zip(part, p):
+            p = probs(sess, np.stack([audio[st:st + win] for st in part]))
+            for st, row in zip(part, p):
                 top = np.argsort(row)[::-1][:config.AUDIO_TOP_K]
-                hits = {int(c): float(row[c]) for c in top if row[c] >= config.AUDIO_MIN_PROB}
-                window_hits.append((s / SR, s / SR + config.AUDIO_WIN_S, hits))
+                hits = {int(c): float(row[c]) for c in top if row[c] >= min_prob}
+                window_hits.append((st / SR, st / SR + config.AUDIO_WIN_S, hits))
         events = merge_events(window_hits, config.AUDIO_HOP_S)
         with db:
             db.execute("DELETE FROM audio_events WHERE media_id=?", (media.id,))
