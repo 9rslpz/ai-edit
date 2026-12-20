@@ -1,0 +1,11 @@
+.venv/
+.cache/
+.tmp/
+tools/
+data/
+models/
+tests/media/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.lnk

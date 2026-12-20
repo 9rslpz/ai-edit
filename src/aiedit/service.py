@@ -1,0 +1,661 @@
+"""Данные для приложения: то, что MCP-инструменты отдают текстом, здесь структурами (JSON).
+
+Модуль не знает про HTTP. Каждая функция берёт соединение с БД и возвращает словари и списки.
+"""
+
+import json
+import re
+import shutil
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+from . import cards, config, labels, queries, scoring, semantic, snap, sound, speech
+from . import plan as planlib
+from .analyzers import STAGES, embed
+from .media import media_dir, run_tool
+from .vram import models
+
+MEDIA_ID_RE = re.compile(r"^m[0-9a-f]{10}$")
+DONE_STATUSES = {"done", "done_with_errors"}
+
+
+def media_name(row) -> str:
+    return Path(row["path"]).name
+
+
+def _media(con: sqlite3.Connection, media_id: str) -> sqlite3.Row:
+    row = con.execute("SELECT * FROM media WHERE id=?", (media_id,)).fetchone()
+    if row is None:
+        raise LookupError(f"нет файла с media_id={media_id}")
+    return row
+
+
+# ---------- библиотека и задания ----------
+
+def job_view(con: sqlite3.Connection, job: sqlite3.Row, media: sqlite3.Row | None = None) -> dict:
+    from .pipeline import estimate_seconds
+
+    stages = con.execute("SELECT stage, status, seconds, error FROM job_stages WHERE job_id=? ORDER BY ord", (job["id"],)).fetchall()
+    finished = sum(1 for s in stages if s["status"] in ("done", "cached", "skipped", "error"))
+    remaining = None
+    if job["status"] in ("queued", "running") and media is not None and media["duration"]:
+        left = [estimate_seconds(con, s["stage"], media["duration"]) for s in stages if s["status"] in ("pending", "running")]
+        remaining = sum(x for x in left if x is not None) if left and all(x is not None for x in left) else None
+    return {"id": job["id"], "status": job["status"], "progress": finished / len(stages) if stages else 0.0,
+            "stages": [{"stage": s["stage"], "status": s["status"], "seconds": s["seconds"], "error": s["error"]} for s in stages],
+            "remaining": remaining, "errors": [f"{s['stage']}: {s['error']}" for s in stages if s["status"] == "error"]}
+
+
+def media_item(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    job = con.execute("SELECT * FROM jobs WHERE media_id=? ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+    shots = con.execute("SELECT COUNT(*) FROM shots WHERE media_id=?", (row["id"],)).fetchone()[0]
+    d = row["duration"] or 0.0
+    return {"id": row["id"], "name": media_name(row), "path": row["path"], "duration": d, "width": row["width"],
+            "height": row["height"], "fps": row["fps"], "vfr": bool(row["is_vfr"]), "audio": bool(row["audio_tracks"]),
+            "language": row["language"], "created_at": row["created_at"], "shots": shots or None,
+            "job": job_view(con, job, row) if job else None, "ready": bool(job and job["status"] in DONE_STATUSES),
+            "exists": Path(row["path"]).exists(), "thumb": f"/api/media/{row['id']}/frame?t={min(d * 0.1, 2.0):.2f}&w=160" if row["width"] else None}
+
+
+def media_list(con: sqlite3.Connection) -> list[dict]:
+    return [media_item(con, r) for r in con.execute("SELECT * FROM media ORDER BY updated_at DESC")]
+
+
+def _has(con, media_id: str, stage: str) -> bool:
+    return con.execute("SELECT 1 FROM stage_cache WHERE media_id=? AND stage=?", (media_id, stage)).fetchone() is not None
+
+
+def media_detail(con: sqlite3.Connection, media_id: str) -> dict:
+    row = _media(con, media_id)
+    d = media_item(con, row)
+    out: dict = {"stages": {s.name: _has(con, media_id, s.name) for s in STAGES}, "warnings": []}
+    if _has(con, media_id, "vad"):
+        n, total = con.execute("SELECT COUNT(*), COALESCE(SUM(end - start), 0) FROM speech_segments WHERE media_id=?", (media_id,)).fetchone()
+        speech_info = {"seconds": total, "share": total / row["duration"] if row["duration"] else 0.0, "segments": n}
+        if _has(con, media_id, "asr"):
+            langs = con.execute("SELECT lang, SUM(end - start) AS d FROM asr_chunks WHERE media_id=? GROUP BY lang ORDER BY d DESC", (media_id,)).fetchall()
+            tot = sum(x["d"] for x in langs) or 1.0
+            speech_info["languages"] = [{"lang": x["lang"], "share": x["d"] / tot} for x in langs]
+            speech_info["words"] = con.execute("SELECT COUNT(*) FROM words WHERE media_id=?", (media_id,)).fetchone()[0]
+        out["speech"] = speech_info
+    if _has(con, media_id, "shots"):
+        shots = con.execute("SELECT start, end, transition_in FROM shots WHERE media_id=? ORDER BY idx", (media_id,)).fetchall()
+        kinds: dict[str, int] = {}
+        for s in shots[1:]:
+            kinds[s["transition_in"]] = kinds.get(s["transition_in"], 0) + 1
+        lens = sorted(s["end"] - s["start"] for s in shots)
+        out["shots"] = {"count": len(shots), "median": lens[len(lens) // 2] if lens else 0.0,
+                        "transitions": [{"kind": k, "ru": cards.TRANSITION_RU.get(k, k), "count": n} for k, n in sorted(kinds.items(), key=lambda x: -x[1])]}
+        miss = con.execute("SELECT COUNT(*) FROM shot_flags WHERE media_id=? AND kind='transnet_only'", (media_id,)).fetchone()[0]
+        if miss:
+            out["warnings"].append(f"Детекторы шотов разошлись в {miss} местах: TransNetV2 видит склейку, OmniShotCut нет.")
+    if _has(con, media_id, "audio_events"):
+        ev = con.execute("SELECT label, SUM(end - start) AS d FROM audio_events WHERE media_id=? GROUP BY label ORDER BY d DESC LIMIT 14", (media_id,)).fetchall()
+        out["sound"] = [{"label": e["label"], "ru": sound.card_name(e["label"]), "seconds": e["d"]} for e in ev if e["label"] not in sound.CARD_IGNORE][:5]
+    if _has(con, media_id, "beats"):
+        bpm = queries.tempo_bpm(con, media_id)
+        n, dn = con.execute("SELECT COUNT(*), COALESCE(SUM(is_downbeat), 0) FROM beats WHERE media_id=?", (media_id,)).fetchone()
+        out["rhythm"] = {"bpm": bpm, "beats": n, "downbeats": dn}
+    if _has(con, media_id, "loudness"):
+        lo = con.execute("SELECT MIN(rms_db), AVG(rms_db), MAX(rms_db) FROM loudness WHERE media_id=?", (media_id,)).fetchone()
+        if lo[0] is not None:
+            out["loudness"] = {"min": lo[0], "mean": lo[1], "max": lo[2]}
+    if _has(con, media_id, "motion"):
+        v = [x[0] for x in con.execute("SELECT energy FROM motion WHERE media_id=?", (media_id,))]
+        if v:
+            out["motion"] = {"mean": float(np.mean(v)), "word": queries.motion_word(float(np.mean(v)))}
+    if _has(con, media_id, "objects"):
+        out["objects"] = [{"label": o["label"], "ru": labels.COCO_RU.get(o["label"], o["label"]), "shots": o["shots"], "seconds": o["seconds"]}
+                          for o in queries.objects_overview(con, media_id, 6)]
+    if row["irregular_frames"] and not row["is_vfr"]:
+        out["warnings"].append(f"{row['irregular_frames']} пропущенных кадров: средний fps {row['avg_fps']:.2f} вместо {row['fps']:g}.")
+    if row["is_vfr"]:
+        out["warnings"].append("Переменный fps: время кадров берётся по меткам, но в Premiere возможен сдвиг синхронизации.")
+    if row["audio_tracks"] and row["audio_tracks"] > 1:
+        out["warnings"].append(f"Аудиодорожек {row['audio_tracks']}, анализируется первая.")
+    if d["job"]:
+        out["warnings"] += [f"Стадия {e}" for e in d["job"]["errors"]]
+    if not d["exists"]:
+        out["warnings"].append("Исходного файла больше нет по прежнему пути: анализ в индексе остался, но плеер и экспорт работать не будут.")
+    return {**d, **out}
+
+
+# ---------- шоты и сигналы ----------
+
+def shots_list(con: sqlite3.Connection, media_id: str) -> list[dict]:
+    _media(con, media_id)
+    return [{"idx": r["idx"], "id": cards.shot_id(r["idx"]), "start": r["start"], "end": r["end"], "transition": r["transition_in"],
+             "transition_ru": cards.TRANSITION_RU.get(r["transition_in"], r["transition_in"]),
+             "trans": [r["trans_start"], r["trans_end"]] if r["trans_start"] is not None else None,
+             "jump": bool(r["has_jump"]), "agreement": r["agreement"]}
+            for r in con.execute("SELECT * FROM shots WHERE media_id=? ORDER BY idx", (media_id,))]
+
+
+def shot_brief(con: sqlite3.Connection, media_id: str, shot: sqlite3.Row) -> dict:
+    """Сводка по шоту для карточки: речь, звук, объекты, движение, ритм, громкость, пометки."""
+    start, end, idx = shot["start"], shot["end"], shot["idx"]
+    words = con.execute("SELECT text, lang FROM words WHERE media_id=? AND start >= ? AND start < ? ORDER BY start", (media_id, start, end)).fetchall()
+    text = " ".join(w["text"] for w in words)
+    langs = [w["lang"] for w in words]
+    events = con.execute("SELECT label, MAX(prob) AS p FROM audio_events WHERE media_id=? AND end > ? AND start < ? AND prob >= ? GROUP BY label ORDER BY p DESC LIMIT 12",
+                         (media_id, start, end, config.AUDIO_CARD_MIN_PROB)).fetchall()
+    objs = con.execute("SELECT label, max_count, avg_area FROM shot_objects WHERE media_id=? AND shot_idx=? ORDER BY max_count * avg_area DESC LIMIT 4", (media_id, idx)).fetchall()
+    motion = queries.motion_mean(con, media_id, start, end)
+    bs = queries.beats_in(con, media_id, start, end)
+    flags = [f for f in con.execute("SELECT time, kind, detail FROM shot_flags WHERE media_id=?", (media_id,)) if f["kind"] == "transnet_only" and start <= f["time"] < end]
+    return {"speech": {"text": text, "lang": max(set(langs), key=langs.count) if langs else None, "words": len(words)},
+            "sound": [{"label": e["label"], "ru": sound.card_name(e["label"]), "prob": e["p"]} for e in events if e["label"] not in sound.CARD_IGNORE][:3],
+            "objects": [{"label": o["label"], "ru": labels.COCO_RU.get(o["label"], o["label"]), "count": o["max_count"], "size": labels.size_word(o["avg_area"])} for o in objs],
+            "motion": {"value": motion, "word": queries.motion_word(motion)} if motion is not None else None,
+            "beats": {"count": len(bs), "down": sum(b["is_downbeat"] for b in bs)} if bs else None,
+            "loudness": queries.loudness_mean(con, media_id, start, end),
+            "flags": [f"TransNetV2 видит склейку на {f['time']:.2f} с, OmniShotCut нет" for f in flags],
+            "unconfirmed": shot["agreement"] == "omni_only"}
+
+
+def shot_detail(con: sqlite3.Connection, media_id: str, idx: int) -> dict:
+    shot = con.execute("SELECT * FROM shots WHERE media_id=? AND idx=?", (media_id, idx)).fetchone()
+    if shot is None:
+        raise LookupError(f"нет шота {idx} у {media_id}")
+    words = con.execute("SELECT start, end, text FROM words WHERE media_id=? AND start >= ? AND start < ? ORDER BY start", (media_id, shot["start"], shot["end"])).fetchall()
+    return {"idx": idx, "id": cards.shot_id(idx), "start": shot["start"], "end": shot["end"], "transition": shot["transition_in"],
+            "transition_ru": cards.TRANSITION_RU.get(shot["transition_in"], shot["transition_in"]),
+            "trans": [shot["trans_start"], shot["trans_end"]] if shot["trans_start"] is not None else None,
+            **shot_brief(con, media_id, shot), "words": [{"start": w["start"], "end": w["end"], "text": w["text"]} for w in words]}
+
+
+def signals(con: sqlite3.Connection, media_id: str, bins: int = 600) -> dict:
+    """Данные «полосы сигнала»: громкость и движение по bins частям (0..1), биты, склейки, речь, события звука."""
+    row = _media(con, media_id)
+    d = float(row["duration"] or 0.0)
+    bins = max(20, min(int(bins), 4000))
+    centers = (np.arange(bins) + 0.5) * d / bins if d else np.zeros(bins)
+
+    def curve(sql: str, scale) -> list[float]:
+        rows = con.execute(sql, (media_id,)).fetchall()
+        if not rows or not d:
+            return []
+        t = np.array([r[0] for r in rows]); v = np.array([r[1] for r in rows])
+        return [round(float(x), 3) for x in np.clip(scale(np.interp(centers, t, v)), 0, 1)]
+
+    events = [{"start": e["start"], "end": e["end"], "label": e["label"], "ru": sound.card_name(e["label"]), "prob": e["prob"]}
+              for e in con.execute("SELECT * FROM audio_events WHERE media_id=? AND prob >= 0.4 ORDER BY start", (media_id,))
+              if e["label"] not in sound.CARD_IGNORE]
+    return {"duration": d, "bins": bins,
+            "loudness": curve("SELECT time, rms_db FROM loudness WHERE media_id=? ORDER BY time", lambda x: (x + 60.0) / 55.0),
+            "motion": curve("SELECT time, energy FROM motion WHERE media_id=? ORDER BY time", lambda x: x / 0.12),
+            "beats": [[r["time"], r["is_downbeat"]] for r in con.execute("SELECT time, is_downbeat FROM beats WHERE media_id=? ORDER BY time", (media_id,))],
+            "speech": [[r["start"], r["end"]] for r in con.execute("SELECT start, end FROM speech_segments WHERE media_id=? ORDER BY start", (media_id,))],
+            "events": events}
+
+
+def transcript(con: sqlite3.Connection, media_id: str, start: float = 0.0, end: float | None = None, words: bool = False) -> list[dict]:
+    _media(con, media_id)
+    cond, args = " AND end > ?" + (" AND start < ?" if end is not None else ""), (media_id, start) + ((end,) if end is not None else ())
+    if words:
+        return [{"start": r["start"], "end": r["end"], "text": r["text"], "conf": r["confidence"]}
+                for r in con.execute(f"SELECT start, end, text, confidence FROM words WHERE media_id=?{cond} ORDER BY start", args)]
+    return [{"start": r["start"], "end": r["end"], "lang": r["lang"], "text": r["text"]}
+            for r in con.execute(f"SELECT start, end, lang, text FROM asr_chunks WHERE media_id=?{cond} ORDER BY start", args)]
+
+
+# ---------- поиск ----------
+
+def _shot_at(con: sqlite3.Connection, media_id: str, t: float) -> sqlite3.Row | None:
+    return con.execute("SELECT * FROM shots WHERE media_id=? AND start <= ? AND end > ? ORDER BY idx LIMIT 1", (media_id, t, t)).fetchone()
+
+
+def _hit(con: sqlite3.Connection, kind: str, media_id: str, shot: sqlite3.Row | None, start: float, end: float, *,
+         score: float | None = None, score_text: str = "", frame_time: float | None = None, title: str = "", text: str = "",
+         media_cache: dict | None = None, extra: dict | None = None) -> dict:
+    cache = media_cache if media_cache is not None else {}
+    if media_id not in cache:
+        cache[media_id] = _media(con, media_id)
+    m = cache[media_id]
+    t = frame_time if frame_time is not None else (start + end) / 2
+    return {"kind": kind, "media_id": media_id, "media_name": media_name(m), "start": start, "end": end,
+            "shot_idx": shot["idx"] if shot else None, "shot_id": cards.shot_id(shot["idx"]) if shot else None,
+            "score": score, "score_text": score_text, "frame_time": t, "title": title, "text": text,
+            "thumb": f"/api/media/{media_id}/frame?t={t:.2f}&w=360" if m["width"] else None,
+            "brief": shot_brief(con, media_id, shot) if shot else None,
+            "transition_ru": cards.TRANSITION_RU.get(shot["transition_in"], shot["transition_in"]) if shot else None, **(extra or {})}
+
+
+def search_frames(con: sqlite3.Connection, query: str, media_id: str | None, top_k: int) -> list[dict]:
+    q = query.strip()
+    if not q:
+        raise ValueError("Опишите, что в кадре: например «двое идут по улице» или «чёрный экран».")
+    if media_id:
+        _media(con, media_id)
+        if not _has(con, media_id, "embed"):
+            raise ValueError("У этого видео ещё нет разметки смысла кадров. Дождитесь конца анализа.")
+    elif not con.execute("SELECT 1 FROM shot_frames LIMIT 1").fetchone():
+        raise ValueError("Ни одно видео ещё не размечено. Добавьте видео и дождитесь анализа.")
+    model, processor = models.get("siglip2", embed.load_siglip)
+    vec = embed.encode_text(model, processor, [embed.query_text(q)])[0]
+    cache: dict = {}
+    out = []
+    for h in semantic.search(con, vec, media_id, max(1, min(top_k, 60))):
+        shot = con.execute("SELECT * FROM shots WHERE media_id=? AND idx=?", (h.media_id, h.shot_idx)).fetchone()
+        out.append(_hit(con, "frame", h.media_id, shot, shot["start"], shot["end"], score=h.cos, score_text=f"сходство {h.cos:.3f}",
+                        frame_time=h.time, title=f"{cards.shot_id(h.shot_idx)}", media_cache=cache,
+                        extra={"weak": h.cos < config.SEMANTIC_WEAK_COS}))
+    return out
+
+
+def search_speech(con: sqlite3.Connection, query: str, media_id: str | None, top_k: int) -> list[dict]:
+    if not query.strip():
+        raise ValueError("Введите слово или фразу из речи.")
+    if media_id:
+        _media(con, media_id)
+    cache: dict = {}
+    out = []
+    for h in speech.search(con, query, media_id, max(1, min(top_k, 60))):
+        shot = _shot_at(con, h.media_id, h.start)
+        out.append(_hit(con, "speech", h.media_id, shot, h.start, h.end, score=h.score, score_text=f"совпадение {h.score:.0f}%",
+                        title=shot and cards.shot_id(shot["idx"]) or "", text=h.context, media_cache=cache))
+    return out
+
+
+def search_sound(con: sqlite3.Connection, label: str, media_id: str | None, min_prob: float, top_k: int) -> list[dict]:
+    found = sound.resolve(label, sound.load_labels())
+    if not found:
+        raise ValueError("Не знаю такого звука. Попробуйте: смех, аплодисменты, музыка, крик, выстрел, собака, сирена, дождь.")
+    marks = ",".join("?" * len(found))
+    cond = f"label IN ({marks})" + (" AND media_id=?" if media_id else "")
+    args = (*found, *((media_id,) if media_id else ()))
+    rows = con.execute(f"SELECT * FROM audio_events WHERE {cond} AND prob >= ? ORDER BY prob DESC LIMIT ?", (*args, min_prob, max(1, min(top_k, 100)))).fetchall()
+    cache: dict = {}
+    return [_hit(con, "sound", r["media_id"], _shot_at(con, r["media_id"], r["start"]), r["start"], r["end"], score=r["prob"],
+                 score_text=f"{r['prob'] * 100:.0f}%", title=sound.card_name(r["label"]), media_cache=cache,
+                 extra={"label": r["label"]}) for r in rows]
+
+
+def search_objects(con: sqlite3.Connection, label: str, media_id: str | None, top_k: int) -> list[dict]:
+    found = labels.resolve_label(label)
+    if not found:
+        raise ValueError("Не знаю такого класса. Попробуйте: человек, машина, собака, кошка, телефон, галстук, бутылка.")
+    marks = ",".join("?" * len(found))
+    cond = f"label IN ({marks})" + (" AND media_id=?" if media_id else "")
+    args = (*found, *((media_id,) if media_id else ()))
+    rows = con.execute(f"SELECT * FROM objects WHERE {cond} ORDER BY avg_area * avg_conf DESC LIMIT ?", (*args, max(1, min(top_k, 100)))).fetchall()
+    cache: dict = {}
+    out = []
+    for r in rows:
+        shot = con.execute("SELECT * FROM shots WHERE media_id=? AND idx=?", (r["media_id"], r["shot_idx"])).fetchone()
+        out.append(_hit(con, "object", r["media_id"], shot, r["start"], max(r["end"], r["start"] + 0.25), score=r["avg_conf"],
+                        score_text=f"{labels.size_word(r['avg_area'])}, {r['avg_area'] * 100:.0f}% кадра",
+                        title=labels.COCO_RU.get(r["label"], r["label"]), media_cache=cache,
+                        extra={"label": r["label"], "frame_time": (r["start"] + r["end"]) / 2}))
+        out[-1]["thumb"] = f"/api/media/{r['media_id']}/frame?t={(r['start'] + r['end']) / 2:.2f}&w=360"
+    return out
+
+
+def highlights(con: sqlite3.Connection, media_id: str, query: str | None, weights: dict | None, top_k: int,
+               min_len: float, max_len: float) -> dict:
+    row = _media(con, media_id)
+    for stage in ("shots", "loudness"):
+        if not _has(con, media_id, stage):
+            raise ValueError("Для подбора моментов нужны шоты и громкость: дождитесь конца анализа.")
+    if top_k < 1 or min_len <= 0 or max_len < min_len:
+        raise ValueError("Нужно: количество не меньше 1 и 0 < минимум ≤ максимум длины.")
+    qs = None
+    if query and query.strip():
+        if not _has(con, media_id, "embed"):
+            raise ValueError("У этого видео нет разметки смысла кадров, поиск по запросу недоступен.")
+        model, processor = models.get("siglip2", embed.load_siglip)
+        qs = scoring.shot_query_scores(con, media_id, embed.encode_text(model, processor, [embed.query_text(query)])[0])
+    cands, sig = scoring.score_highlights(con, media_id, row["duration"], weights, top_k, min_len, max_len, qs)
+    media = media_item(con, row)
+    items = []
+    for c in cands:
+        t = (c.start + c.end) / 2
+        items.append({"kind": "highlight", "media_id": media_id, "media_name": media["name"], "start": c.start, "end": c.end,
+                      "score": c.score, "score_text": f"{c.score:+.2f}", "frame_time": t, "text": c.text,
+                      "title": f"{cards.shot_id(c.first_shot)}–{cards.shot_id(c.last_shot)}" if c.last_shot != c.first_shot else cards.shot_id(c.first_shot),
+                      "thumb": f"/api/media/{media_id}/frame?t={t:.2f}&w=360" if row["width"] else None,
+                      "parts": [{"key": k, "title": scoring.TITLES[k], "value": v, "detail": c.details.get(k, "")}
+                                for k, v in sorted(c.parts.items(), key=lambda kv: -abs(kv[1]))]})
+    return {"items": items, "missing": sig.missing, "weights": scoring.merge_weights(weights)}
+
+
+def snap_beat(con: sqlite3.Connection, media_id: str, t: float, tolerance_ms: float = 120.0) -> dict:
+    _media(con, media_id)
+    s = snap.snap_to_beat(con, media_id, t, tolerance_ms)
+    return {"time": s.time, "beat": s.beat, "beat_delta_ms": s.beat_delta_ms, "downbeat": s.downbeat,
+            "downbeat_delta_ms": s.downbeat_delta_ms, "nearest": s.nearest_beat, "nearest_delta_ms": s.nearest_delta_ms}
+
+
+def snap_speech(con: sqlite3.Connection, media_id: str, t: float) -> dict:
+    row = _media(con, media_id)
+    s = snap.snap_to_speech_boundary(con, media_id, t, row["duration"])
+    no_speech = s.gap is None or s.gap == (0.0, row["duration"])
+    return {"time": s.time, "snapped": s.snapped, "delta_ms": s.delta_ms, "inside_speech": s.inside_speech,
+            "gap": list(s.gap) if s.gap else None, "no_speech": no_speech}
+
+
+# ---------- монтажи ----------
+
+def _plan_row(con: sqlite3.Connection, plan_id: int) -> sqlite3.Row:
+    row = con.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+    if row is None:
+        raise LookupError(f"нет монтажа {plan_id}")
+    return row
+
+
+def _plan_view(row: sqlite3.Row, full: bool = True) -> dict:
+    data = json.loads(row["data"])
+    out = {"id": row["id"], "name": row["name"], "updated_at": row["updated_at"], "clips": len(data.get("clips", [])),
+           "duration": sum(max(0.0, float(c.get("src_out", 0)) - float(c.get("src_in", 0))) for c in data.get("clips", []))}
+    if full:
+        out["plan"] = data
+    return out
+
+
+def plans_list(con: sqlite3.Connection) -> list[dict]:
+    return [_plan_view(r, full=False) for r in con.execute("SELECT * FROM plans ORDER BY updated_at DESC")]
+
+
+def plan_create(con: sqlite3.Connection, name: str) -> dict:
+    name = (name or "").strip() or "Новый монтаж"
+    data = {"name": name, "fps": 30, "width": 1920, "height": 1080, "clips": [], "markers": []}
+    now = time.time()
+    with con:
+        pid = con.execute("INSERT INTO plans(name, data, created_at, updated_at) VALUES (?,?,?,?)", (name, json.dumps(data, ensure_ascii=False), now, now)).lastrowid
+    return _plan_view(_plan_row(con, pid))
+
+
+def plan_get(con: sqlite3.Connection, plan_id: int) -> dict:
+    return _plan_view(_plan_row(con, plan_id))
+
+
+def plan_save(con: sqlite3.Connection, plan_id: int, data: dict) -> dict:
+    _plan_row(con, plan_id)
+    if not isinstance(data, dict):
+        raise ValueError("Монтаж должен быть объектом с полями name, fps, clips, markers.")
+    for key in ("clips", "markers"):
+        if not isinstance(data.get(key, []), list):
+            raise ValueError(f"Поле {key} должно быть списком.")
+    name = str(data.get("name") or "Монтаж").strip()[:120]
+    with con:
+        con.execute("UPDATE plans SET name=?, data=?, updated_at=? WHERE id=?", (name, json.dumps(data, ensure_ascii=False), time.time(), plan_id))
+    return _plan_view(_plan_row(con, plan_id))
+
+
+def plan_delete(con: sqlite3.Connection, plan_id: int) -> None:
+    _plan_row(con, plan_id)
+    with con:
+        con.execute("DELETE FROM plans WHERE id=?", (plan_id,))
+
+
+def plan_validate(con: sqlite3.Connection, data: dict) -> dict:
+    try:
+        plan = planlib.parse_plan(data)
+    except planlib.PlanError as e:
+        return {"ok": False, "errors": [str(e)], "warnings": [], "duration": 0.0}
+    rep = planlib.validate(con, plan)
+    return {"ok": rep.ok, "errors": rep.errors, "warnings": rep.warnings, "duration": rep.duration, "plan": planlib.plan_to_dict(plan)}
+
+
+def plan_export(con: sqlite3.Connection, data: dict, file_name: str | None = None) -> dict:
+    from . import export_xml
+
+    plan = planlib.parse_plan(data)
+    rep = planlib.validate(con, plan)
+    if not rep.ok:
+        raise ValueError("План не прошёл проверку: " + "; ".join(rep.errors))
+    safe = re.sub(r'[\\/:*?"<>|]+', "_", (file_name or plan.name).strip()) or "VOLUMED"
+    out = export_xml.export(con, plan, config.EXPORT_DIR / f"{safe}.xml")
+    return {"path": str(out), "folder": str(out.parent), "warnings": rep.warnings, "duration": rep.duration, "hint": export_xml.IMPORT_HINT}
+
+
+def polish_xml(
+    xml_path: str | Path,
+    output_xml: str | Path | None = None,
+    mode: str = "auto",
+    max_slip_s: float = 0.8,
+    freeze_frames: int = 8,
+    freeze_threshold: float = 0.65,
+    video_tracks: list[int] | None = None,
+    con: sqlite3.Connection | None = None,
+    vo_media_id: str | None = None,
+    audio_track_index: int = 0,
+) -> dict:
+    """Отполировать видео-стыки в FCP7 XML по движению, экспозиции и паузам озвучки."""
+    from . import cut_polish
+
+    spans = cut_polish.extract_vo_speech_spans(con, xml_path, vo_media_id=vo_media_id, audio_track_index=audio_track_index)
+    rep = cut_polish.polish_fcp7_xml(
+        xml_path,
+        output_xml,
+        mode=mode,
+        max_slip_s=max_slip_s,
+        freeze_frames=freeze_frames,
+        freeze_threshold=freeze_threshold,
+        video_tracks=video_tracks,
+        speech_spans=spans or None,
+    )
+    return {
+        "input_xml": rep.input_xml,
+        "output_xml": rep.output_xml,
+        "cuts_checked": rep.cuts_checked,
+        "slipped": rep.slipped,
+        "frozen": rep.frozen,
+        "warnings": rep.warnings,
+        "summary": rep.summary(),
+        "changes": [
+            {
+                "track": c.track_index,
+                "clip_a": c.clip_a,
+                "clip_b": c.clip_b,
+                "time_s": round(c.cut_time_s, 3),
+                "action": c.action,
+                "slip_frames": c.slip_frames,
+                "hold_frames": c.hold_frames,
+                "cost_before": c.cost_before,
+                "cost_after": c.cost_after,
+                "hold_path": c.hold_path,
+                "speech_safe": c.speech_safe,
+                "vo_before": c.vo_before,
+                "vo_after": c.vo_after,
+            }
+            for c in rep.changes
+        ],
+    }
+
+
+def vo_slots(
+    con: sqlite3.Connection | None,
+    xml_path: str | Path,
+    vo_media_id: str | None = None,
+    audio_track_index: int = 0,
+    min_slot_s: float = 2.0,
+    max_slot_s: float = 7.0,
+) -> list[dict]:
+    """Разбить озвучку в XML на сюжетные слоты [start, end, text] для глобальной сборки."""
+    from . import cut_polish, story_assemble
+
+    spans = cut_polish.extract_vo_speech_spans(con, xml_path, vo_media_id=vo_media_id, audio_track_index=audio_track_index)
+    slots = story_assemble.build_vo_slots(spans, min_slot_s=min_slot_s, max_slot_s=max_slot_s)
+    return [{"slot": i + 1, "start": round(s.start, 3), "end": round(s.end, 3), "text": s.text, "query": s.query}
+            for i, s in enumerate(slots)]
+
+
+def assemble_story(
+    con: sqlite3.Connection,
+    base_xml: str | Path,
+    output_xml: str | Path,
+    slots_data: list[dict] | None = None,
+    media_ids: list[str] | None = None,
+    vo_media_id: str | None = None,
+    polish_cuts: bool = True,
+    mode: str = "auto",
+) -> dict:
+    """Собрать видеодорожку по всей базе VOLUMED под слоты озвучки с оптимизацией стыков."""
+    from . import cut_polish, story_assemble
+
+    if slots_data:
+        slots = [
+            story_assemble.StorySlot(
+                start=float(s["start"]),
+                end=float(s["end"]),
+                text=str(s.get("text") or ""),
+                query=str(s.get("query") or s.get("text") or ""),
+            )
+            for s in slots_data
+        ]
+    else:
+        spans = cut_polish.extract_vo_speech_spans(con, base_xml, vo_media_id=vo_media_id)
+        slots = story_assemble.build_vo_slots(spans)
+    return story_assemble.assemble_onto_xml(
+        con, base_xml, output_xml, slots, media_ids=media_ids, vo_media_id=vo_media_id, polish_cuts=polish_cuts, mode=mode
+    )
+
+
+# ---------- плеер: видео, которое умеет показать WebView2 ----------
+
+PLAYABLE_VIDEO = {"h264", "vp8", "vp9", "av1"}
+PLAYABLE_AUDIO = {"aac", "mp3", "opus", "vorbis"}
+PLAYABLE_EXT = {".mp4", ".m4v", ".mov", ".webm"}
+_previews: dict[str, str] = {}          # media_id -> running | done | error: ...
+_preview_lock = threading.Lock()
+
+
+def needs_preview(row: sqlite3.Row) -> bool:
+    """Исходник нельзя отдать плееру как есть: HEVC, ProRes, 10 бит, mkv, экзотический звук."""
+    try:
+        streams = json.loads(row["probe_json"])["streams"]
+    except Exception:
+        return True
+    v = next((s for s in streams if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")), None)
+    a = [s for s in streams if s["codec_type"] == "audio"]
+    if Path(row["path"]).suffix.lower() not in PLAYABLE_EXT:
+        return True
+    if v is not None and (v["codec_name"] not in PLAYABLE_VIDEO or v.get("pix_fmt") not in ("yuv420p", "yuvj420p")):
+        return True
+    return bool(a) and a[0]["codec_name"] not in PLAYABLE_AUDIO
+
+
+def preview_path(media_id: str) -> Path:
+    return media_dir(media_id) / "preview.mp4"
+
+
+def ensure_preview(row: sqlite3.Row) -> str:
+    """Статус плейбэк-копии: ready (можно играть исходник или копию), running, error: …. Копию делает фоновый поток."""
+    mid = row["id"]
+    if not needs_preview(row):
+        return "ready"
+    if preview_path(mid).exists():
+        return "ready"
+    with _preview_lock:
+        state = _previews.get(mid)
+        if state == "running" or (state or "").startswith("error"):
+            return state
+        _previews[mid] = "running"
+
+    def work():
+        out = preview_path(mid)
+        tmp = out.with_name("preview.part.mp4")
+        try:
+            run_tool([config.FFMPEG, "-nostdin", "-y", "-v", "error", "-i", row["path"], "-map", "0:v:0", "-map", "0:a:0?",
+                      "-vf", "scale=-2:'min(720,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                      "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp)])
+            tmp.replace(out)
+            state = "ready"
+        except Exception as e:  # noqa: BLE001  ошибку показываем пользователю, поток не должен падать молча
+            tmp.unlink(missing_ok=True)
+            state = f"error: {e}"
+        with _preview_lock:
+            _previews[mid] = state
+
+    threading.Thread(target=work, name=f"preview-{mid}", daemon=True).start()
+    return "running"
+
+
+def playback_file(row: sqlite3.Row) -> Path | None:
+    """Файл для плеера, если он уже готов (исходник или копия), иначе None."""
+    if not needs_preview(row):
+        return Path(row["path"])
+    p = preview_path(row["id"])
+    return p if p.exists() else None
+
+
+# ---------- обслуживание ----------
+
+def purge_media(con: sqlite3.Connection, media_id: str) -> int:
+    """Убрать видео из индекса и стереть производные файлы в data/<id>/. Исходник не трогаем. -> освобождено байт."""
+    if not MEDIA_ID_RE.match(media_id):
+        raise ValueError("некорректный media_id")
+    _media(con, media_id)
+    tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+    with con:
+        # job_stages ссылается на jobs, а не на media: без этой строки удаление заданий нарушало бы внешний ключ
+        con.execute("DELETE FROM job_stages WHERE job_id IN (SELECT id FROM jobs WHERE media_id=?)", (media_id,))
+        for t in tables:
+            if t != "media" and any(c[1] == "media_id" for c in con.execute(f"PRAGMA table_info({t})")):
+                con.execute(f"DELETE FROM {t} WHERE media_id=?", (media_id,))
+        con.execute("DELETE FROM media WHERE id=?", (media_id,))
+    semantic._cache.pop(media_id, None)
+    d = (config.DATA_DIR / media_id).resolve()
+    freed = 0
+    if d.is_dir() and d.parent == config.DATA_DIR.resolve():
+        freed = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+        shutil.rmtree(d, ignore_errors=True)
+    return freed
+
+
+def clear_cache(media_id: str | None = None) -> int:
+    """Стереть кадры-JPEG и плейбэк-копии (их можно построить заново). -> освобождено байт."""
+    dirs = [config.DATA_DIR / media_id] if media_id else [p for p in config.DATA_DIR.iterdir() if p.is_dir() and MEDIA_ID_RE.match(p.name)]
+    freed = 0
+    for d in dirs:
+        fr = d / "frames"
+        if fr.is_dir():
+            freed += sum(f.stat().st_size for f in fr.rglob("*") if f.is_file())
+            shutil.rmtree(fr, ignore_errors=True)
+        pv = d / "preview.mp4"
+        if pv.exists():
+            freed += pv.stat().st_size
+            pv.unlink(missing_ok=True)
+            _previews.pop(d.name, None)
+    return freed
+
+
+def _dir_size(p: Path) -> int:
+    return sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.exists() else 0
+
+
+def _cache_bytes() -> int:
+    """Кадры-JPEG и плейбэк-копии: всё, что clear_cache умеет стереть."""
+    total = 0
+    for d in config.DATA_DIR.iterdir():
+        if d.is_dir() and MEDIA_ID_RE.match(d.name):
+            total += _dir_size(d / "frames")
+            pv = d / "preview.mp4"
+            total += pv.stat().st_size if pv.exists() else 0
+    return total
+
+
+def system_info() -> dict:
+    import torch
+
+    gpu = None
+    if torch.cuda.is_available():
+        free, total = torch.cuda.mem_get_info()
+        gpu = {"name": torch.cuda.get_device_name(0), "vram_total": total, "vram_free": free}
+    usage = lambda p: (lambda u: {"free": u.free, "total": u.total})(shutil.disk_usage(p))
+    hub = config.MODELS_DIR / "hf" / "hub"
+    checks = {
+        "Речь: GigaAM-v3": hub / "models--istupakov--gigaam-v3-onnx", "Речь: Parakeet v3": hub / "models--istupakov--parakeet-tdt-0.6b-v3-onnx",
+        "Язык: Whisper base": hub / "models--Systran--faster-whisper-base", "Шоты: OmniShotCut v1.5": hub / "models--uva-cv-lab--OmniShotCut_v1.5",
+        "Смысл кадров: SigLIP 2": hub / "models--google--siglip2-so400m-patch14-384", "Звук: CED-Base": hub / "models--mispeech--ced-base",
+        "Объекты: YOLO26m": config.YOLO_WEIGHTS, "Ритм: beat_this": config.MODELS_DIR / "torch" / "hub" / "checkpoints" / "beat_this-final0.ckpt",
+    }
+    return {"gpu": gpu, "disk_data": usage(config.DATA_DIR), "disk_models": usage(config.MODELS_DIR),
+            "data_dir": str(config.DATA_DIR.resolve()), "export_dir": str(config.EXPORT_DIR), "models_dir": str(config.MODELS_DIR),
+            "models": [{"name": n, "ok": p.exists(), "size": _dir_size(p) if p.is_dir() else (p.stat().st_size if p.exists() else 0)} for n, p in checks.items()],
+            "cache_bytes": _cache_bytes(), "ffmpeg": bool(config.FFMPEG)}

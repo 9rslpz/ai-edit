@@ -1,0 +1,58 @@
+[project]
+name = "aiedit"
+version = "0.1.0"
+description = "Локальный MCP-сервер: анализ видео моделями, индекс для LLM, экспорт в Premiere"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch==2.14.1",
+    "torchvision",
+    "torchaudio",
+    "mcp>=2.3.0",
+    "onnx-asr[gpu,hub]==0.12.0",
+    "silero-vad==6.2.3",
+    "faster-whisper==1.2.1",
+    "rapidfuzz>=3",
+    "omnishotcut",
+    "transnetv2-pytorch==1.0.5",
+    "transformers>=5.22.2",
+    "safetensors>=0.8.0",
+    "ultralytics==8.4.209",
+    "beat-this==1.1.0",
+    "opentimelineio-plugins==0.18.1",
+    "fastapi>=0.162.4",
+    "pywebview>=6.2.1",
+    "lap>=0.5.14",
+]
+
+[project.scripts]
+aiedit-server = "aiedit.server:main"
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# временные папки тестов тоже в проекте, даже если env.ps1 не подключён
+addopts = "--basetemp=.tmp/pytest"
+
+[tool.uv]
+# faster-whisper тянет CPU-onnxruntime; он ставится в тот же модуль, что onnxruntime-gpu, и ломает его
+override-dependencies = ["onnxruntime; sys_platform == 'never'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
+torchaudio = { index = "pytorch-cu130" }
+omnishotcut = { git = "https://github.com/UVA-Computer-Vision-Lab/OmniShotCut.git", rev = "4f8033cbf352e3ce183d32567b51b41250105b74" }
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

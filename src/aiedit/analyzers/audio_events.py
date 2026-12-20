@@ -1,0 +1,98 @@
+"""События в звуке: CED (AudioSet, 527 классов) через ONNX, без trust_remote_code.
+
+Окна AUDIO_WIN_S с шагом AUDIO_HOP_S; из каждого окна берём классы с вероятностью выше порога (не больше
+AUDIO_TOP_K), подряд идущие окна одного класса склеиваем в событие, prob = максимум.
+"""
+
+import json
+import sqlite3
+
+import numpy as np
+
+from .. import config
+from ..media import Media, read_audio16k
+from ..vram import models
+from .base import Analyzer
+
+SR = config.AUDIO_SR
+
+
+def load_ced():
+    import onnxruntime as ort
+    from huggingface_hub import hf_hub_download
+
+    cfg = json.load(open(hf_hub_download(config.CED_REPO, "config.json"), encoding="utf-8"))
+    labels = [cfg["id2label"][str(i)] for i in range(len(cfg["id2label"]))]
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    sess = ort.InferenceSession(hf_hub_download(config.CED_REPO, "model.onnx"), sess_options=opts,
+                                providers=["CPUExecutionProvider"])
+    return sess, labels
+
+
+def window_starts(n_samples: int, win: int, hop: int) -> list[int]:
+    """Начала окон; хвост короче окна добирается окном, прижатым к концу файла."""
+    if n_samples <= win:
+        return [0]
+    starts = list(range(0, n_samples - win + 1, hop))
+    if starts[-1] + win < n_samples:
+        starts.append(n_samples - win)
+    return starts
+
+
+def probs(sess, batch: np.ndarray) -> np.ndarray:
+    """[b, samples] float32 -> вероятности классов [b, 527]."""
+    out = sess.run(None, {sess.get_inputs()[0].name: batch})[0]
+    return 1.0 / (1.0 + np.exp(-out)) if (out.min() < 0 or out.max() > 1) else out
+
+
+def merge_events(window_hits: list[tuple[float, float, dict[int, float]]], hop: float) -> list[tuple[float, float, int, float]]:
+    """[(начало окна, конец окна, {класс: вероятность})] -> [(начало, конец, класс, макс. вероятность)]."""
+    open_: dict[int, list] = {}
+    done = []
+    for start, end, hits in window_hits:
+        for cls in [c for c in open_ if c not in hits]:
+            done.append(open_.pop(cls))
+        for cls, p in hits.items():
+            ev = open_.get(cls)
+            if ev is not None and start <= ev[1] + hop * 0.5 + 1e-9:
+                ev[1], ev[3] = end, max(ev[3], p)
+            else:
+                if ev is not None:
+                    done.append(ev)
+                open_[cls] = [start, end, cls, p]
+    done += open_.values()
+    return sorted((tuple(e) for e in done), key=lambda e: (e[0], e[2]))
+
+
+class AudioEvents(Analyzer):
+    name = "audio_events"
+    version = "1"
+    depends_on = ["audio16k"]
+
+    def skip_reason(self, media: Media) -> str | None:
+        return None if media.audio_tracks else "в файле нет аудио"
+
+    def run(self, media: Media, db: sqlite3.Connection, low_memory: bool = False) -> None:
+        audio = read_audio16k(media.dir)
+        sess, labels = models.get("ced", load_ced)
+        win, hop = int(config.AUDIO_WIN_S * SR), int(config.AUDIO_HOP_S * SR)
+        if len(audio) < win:                                    # короче окна: дополняем тишиной
+            audio = np.pad(audio, (0, win - len(audio)))
+        starts = window_starts(len(audio), win, hop)
+
+        window_hits = []
+        bs = 8 if low_memory else 32
+        for i in range(0, len(starts), bs):
+            part = starts[i:i + bs]
+            p = probs(sess, np.stack([audio[s:s + win] for s in part]))
+            for s, row in zip(part, p):
+                top = np.argsort(row)[::-1][:config.AUDIO_TOP_K]
+                hits = {int(c): float(row[c]) for c in top if row[c] >= config.AUDIO_MIN_PROB}
+                window_hits.append((s / SR, s / SR + config.AUDIO_WIN_S, hits))
+        events = merge_events(window_hits, config.AUDIO_HOP_S)
+        with db:
+            db.execute("DELETE FROM audio_events WHERE media_id=?", (media.id,))
+            db.executemany("INSERT INTO audio_events(media_id, start, end, label, prob) VALUES (?,?,?,?,?)",
+                           [(media.id, round(a, 3), round(min(b, len(audio) / SR), 3), labels[c], round(p, 4))
+                            for a, b, c, p in events])
