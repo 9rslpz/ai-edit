@@ -3,6 +3,7 @@ name = "aiedit"
 version = "0.1.0"
 description = "Локальный MCP-сервер: анализ видео моделями, индекс для LLM, экспорт в Premiere"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "torch==2.14.1",
