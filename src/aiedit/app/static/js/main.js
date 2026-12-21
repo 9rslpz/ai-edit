@@ -7,6 +7,7 @@ import { mountFeed } from "./feed.js";
 import { mountComposer } from "./composer.js";
 import { mountInspector } from "./inspector.js";
 import { openAddModal } from "./modals.js";
+import { t } from "./i18n.js";
 
 loadUi();
 
@@ -20,7 +21,7 @@ const topbar = h("div", { class: "topbar" });
 const center = h("main", { class: "center" }, topbar, threadWrap, composer);
 const insp = h("aside", { class: "insp", "aria-label": "Плеер и монтаж" });
 const shell = h("div", { class: "shell" }, side, center, insp);
-const dropOverlay = h("div", { class: "drop-overlay" }, h("div", {}, "Отпустите файл, чтобы добавить его в VOLUMED"));
+const dropOverlay = h("div", { class: "drop-overlay" }, h("div", {}, t("drop_hint")));
 app.append(shell, dropOverlay);
 
 function layout() {
@@ -35,14 +36,14 @@ function renderTop() {
   if (sig === topSig) return;                      // подсказка выбора области не должна закрываться от опроса библиотеки
   topSig = sig;
   let pop = null;
-  const label = S.scope ? S.byId[S.scope]?.name || "Одно видео" : "Все видео";
+  const label = S.scope ? S.byId[S.scope]?.name || t("all_videos") : t("all_videos");
   const btn = h("button", { class: "scope", "aria-haspopup": "listbox", title: "Где искать" }, icon("search", 15), h("span", { class: "trunc" }, label), icon("chevron", 14));
   btn.addEventListener("click", (e) => {
     e.stopPropagation();
     if (pop) { pop.remove(); pop = null; return; }
     const choose = (id) => { S.scope = id; saveUi(); emit("scope"); pop?.remove(); pop = null; };
     pop = h("div", { class: "popover", style: { top: "40px", left: "0" }, role: "listbox" },
-      h("button", { class: "pop-item" + (!S.scope ? " on" : ""), role: "option", onClick: () => choose(null) }, icon("film", 15), "Все видео"),
+      h("button", { class: "pop-item" + (!S.scope ? " on" : ""), role: "option", onClick: () => choose(null) }, icon("film", 15), t("all_videos")),
       ...S.media.map((m) => h("button", { class: "pop-item" + (S.scope === m.id ? " on" : ""), role: "option", onClick: () => choose(m.id) }, icon("film", 15), h("span", { class: "trunc" }, m.name))));
     scopeBox.append(pop);
     const off = (ev) => { if (!pop?.contains(ev.target)) { pop?.remove(); pop = null; document.removeEventListener("click", off); } };
@@ -50,10 +51,10 @@ function renderTop() {
   });
   clear(scopeBox, btn);
   clear(topbar,
-    S.sideOff && h("button", { class: "btn btn-icon btn-ghost", title: "Показать библиотеку (Ctrl+B)", "aria-label": "Показать библиотеку", onClick: () => { S.sideOff = false; layout(); renderTop(); } }, icon("panel-l", 18)),
+    S.sideOff && h("button", { class: "btn btn-icon btn-ghost", title: t("show_library"), "aria-label": t("show_library"), onClick: () => { S.sideOff = false; layout(); renderTop(); } }, icon("panel-l", 18)),
     scopeBox, h("div", { class: "grow" }),
-    S.inspOff && h("button", { class: "btn btn-icon btn-ghost", title: "Показать плеер и монтаж", "aria-label": "Показать плеер и монтаж", onClick: () => { S.inspOff = false; layout(); renderTop(); } }, icon("panel-r", 18)),
-    !S.sideOff && h("button", { class: "btn btn-icon btn-ghost", title: "Скрыть библиотеку (Ctrl+B)", "aria-label": "Скрыть библиотеку", onClick: () => { S.sideOff = true; layout(); renderTop(); } }, icon("panel-l", 18)));
+    S.inspOff && h("button", { class: "btn btn-icon btn-ghost", title: t("show_inspector"), "aria-label": t("show_inspector"), onClick: () => { S.inspOff = false; layout(); renderTop(); } }, icon("panel-r", 18)),
+    !S.sideOff && h("button", { class: "btn btn-icon btn-ghost", title: t("hide_library"), "aria-label": t("hide_library"), onClick: () => { S.sideOff = true; layout(); renderTop(); } }, icon("panel-l", 18)));
 }
 
 mountSidebar(side);

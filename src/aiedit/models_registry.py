@@ -43,6 +43,7 @@ class ModelSpec(BaseModel):
     id: str
     slot: SlotName
     label: str
+    label_en: str = ""
     backend: Literal["silero", "onnx_asr", "faster_whisper", "omnishotcut", "transnetv2", "transformers", "onnx", "beat_this", "ultralytics", "llama_server", "openai_http"]
     kind: Literal["index", "online"] = "index"
     source: str                      # HF repo_id, имя модели onnx_asr или путь к весам
@@ -55,6 +56,7 @@ class ModelSpec(BaseModel):
     presets: list[Literal["eco", "balanced", "quality"]] = Field(default_factory=list)
     cache_fingerprint: str
     notes: str = ""
+    notes_en: str = ""
     stage: str | None = None         # стадия pipeline, связанная со слотом
 
 
@@ -443,18 +445,18 @@ PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
-SLOTS_ORDER: list[tuple[SlotName, str]] = [
-    ("vad", "Речь есть/нет (VAD)"),
-    ("langid", "Определение языка"),
-    ("asr_ru", "Расшифровка (RU)"),
-    ("asr_other", "Расшифровка (EN/EU)"),
-    ("shots_primary", "Шоты (основной)"),
-    ("shots_secondary", "Шоты (второе мнение)"),
-    ("embed", "Смысл кадров (Embed)"),
-    ("audio_events", "События звука"),
-    ("beats", "Ритм (биты)"),
-    ("objects", "Объекты (YOLO)"),
-    ("llm", "Локальная LLM"),
+SLOTS_ORDER: list[tuple[SlotName, str, str]] = [
+    ("vad", "Речь есть/нет (VAD)", "Voice activity (VAD)"),
+    ("langid", "Определение языка", "Language detection"),
+    ("asr_ru", "Расшифровка (RU)", "Speech recognition (RU)"),
+    ("asr_other", "Расшифровка (EN/EU)", "Speech recognition (EN/EU)"),
+    ("shots_primary", "Шоты (основной)", "Shot detector (primary)"),
+    ("shots_secondary", "Шоты (второе мнение)", "Shot detector (secondary)"),
+    ("embed", "Смысл кадров (Embed)", "Frame semantics (Embed)"),
+    ("audio_events", "События звука", "Audio events"),
+    ("beats", "Ритм (биты)", "Rhythm (beats)"),
+    ("objects", "Объекты (YOLO)", "Objects (YOLO)"),
+    ("llm", "Локальная LLM", "Local LLM"),
 ]
 
 
@@ -581,13 +583,15 @@ def registry_view() -> dict[str, Any]:
     """Полный срез реестра для GET /api/models."""
     s = settings_mod.get_settings()
     slots_out = []
-    for slot_id, slot_title in SLOTS_ORDER:
+    for slot_id, slot_title, slot_title_en in SLOTS_ORDER:
         cur = active_model_id(slot_id)
         options = []
         for spec in models_for_slot(slot_id):
             st = install_status(spec)
             options.append({
                 **spec.model_dump(),
+                "label_en": spec.label_en or spec.label,
+                "notes_en": spec.notes_en or _auto_en_note(spec.id),
                 "installed": st["installed"],
                 "size_bytes": st["size_bytes"],
                 "local_path": st["path"],
@@ -596,6 +600,7 @@ def registry_view() -> dict[str, Any]:
         slots_out.append({
             "slot": slot_id,
             "title": slot_title,
+            "title_en": slot_title_en,
             "active_model_id": cur,
             "options": options,
         })
@@ -605,6 +610,34 @@ def registry_view() -> dict[str, Any]:
         "idle_unload_sec": s.models.idle_unload_sec,
         "slots": slots_out,
     }
+
+
+_NOTES_EN = {
+    "silero-vad": "Built-in, very fast, CPU.",
+    "whisper-tiny-langid": "Faster, slightly weaker on short segments.",
+    "whisper-base-langid": "Default (CPU, int8).",
+    "gigaam-v3-e2e-rnnt": "Best local ASR for Russian (installed).",
+    "gigaam-v3-e2e-rnnt-int8": "Lower VRAM/disk, some ONNX ops may fall back to CPU.",
+    "nemo-parakeet-tdt-0.6b-v3": "Default for English & 25 European languages (installed).",
+    "nemo-parakeet-tdt-0.6b-v3-int8": "Lower VRAM and disk usage.",
+    "omnishotcut-v1.5": "Shot boundaries, transition types and jump cuts (installed).",
+    "transnetv2": "Built-in secondary detector confirming hard cuts.",
+    "siglip2-so400m-384": "Multilingual frame search (installed).",
+    "siglip2-base-patch16-224": "Lighter and faster; uses separate embeddings_siglip2-base-224.npy.",
+    "ced-base": "527 AudioSet sound classes (installed).",
+    "beat-this-final0": "Beats and downbeats (installed).",
+    "yolo26n": "Fastest, weaker on small objects.",
+    "yolo26m": "Default balanced detector (COCO + ByteTrack).",
+    "yolo26l": "More accurate on small objects, heavier.",
+    "qwen2.5-7b-instruct-q4km": "Recommended for RTX 3070 Ti (exclusive GPU slot, store on F:).",
+    "qwen2.5-3b-instruct-q4km": "Fast startup, low VRAM, great for RU↔EN & routing.",
+    "qwen2.5-1.5b-instruct-q4km": "Zero-VRAM CPU mode, never blocks Premiere or indexing.",
+    "external-openai-http": "Connect to running Ollama or LM Studio.",
+}
+
+
+def _auto_en_note(model_id: str) -> str:
+    return _NOTES_EN.get(model_id, "")
 
 
 def active_embed_space() -> str:

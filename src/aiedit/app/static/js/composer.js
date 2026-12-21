@@ -3,26 +3,28 @@
 import { S, on, emit, saveUi, toast } from "./state.js";
 import { h, clear, icon } from "./util.js";
 import { runTurn } from "./feed.js";
+import { t } from "./i18n.js";
 
-const MODES = [["frame", "Кадр", "frame"], ["speech", "Речь", "quote"], ["sound", "Звук", "speaker"], ["object", "Объекты", "box"], ["highlight", "Моменты", "spark"]];
+const MODES = [["all", "mode_all", "search"], ["frame", "mode_frame", "frame"], ["speech", "mode_speech", "quote"], ["sound", "mode_sound", "speaker"], ["object", "mode_object", "box"], ["highlight", "mode_highlight", "spark"]];
 const PLACEHOLDER = {
-  frame: "Опишите кадр: двое идут по улице, чёрный экран, человек в пиджаке…",
-  speech: "Слово или фраза из речи…",
-  sound: "Какой звук: смех, аплодисменты, музыка, выстрел, сирена…",
-  object: "Какой объект: человек, машина, собака, телефон, галстук…",
-  highlight: "Что важно при подборе (необязательно): крупный план, смех…",
+  all: "ph_all",
+  frame: "ph_frame",
+  speech: "ph_speech",
+  sound: "ph_sound",
+  object: "ph_object",
+  highlight: "ph_highlight",
 };
-const WEIGHTS = [["query", "Сходство с запросом", 1], ["sound", "События звука", 1], ["loudness", "Громкость", 0.5], ["closeup", "Крупный план", 0.4], ["motion", "Движение", 0.6],
-  ["dark", "Штраф: тёмный кадр", 1], ["blur", "Штраф: размытие", 0.5], ["pause", "Штраф: пауза", 0.7], ["filler", "Штраф: оговорки", 0.4]];
+const WEIGHTS = [["query", "w_query", 1], ["sound", "w_sound", 1], ["loudness", "w_loudness", 0.5], ["closeup", "w_closeup", 0.4], ["motion", "w_motion", 0.6],
+  ["dark", "w_dark", 1], ["blur", "w_blur", 0.5], ["pause", "w_pause", 0.7], ["filler", "w_filler", 0.4]];
 
 export function mountComposer(root) {
-  const ta = h("textarea", { rows: 1, "aria-label": "Запрос", spellcheck: "false" });
-  const send = h("button", { class: "send", "aria-label": "Найти", title: "Найти (Enter)" }, icon("search", 17));
-  const filtersBtn = h("button", { class: "btn btn-icon btn-ghost", "aria-label": "Фильтры", title: "Фильтры", "aria-expanded": "false" }, icon("sliders", 18));
-  const modes = h("div", { class: "modes", role: "radiogroup", "aria-label": "Что искать" });
+  const ta = h("textarea", { rows: 1, "aria-label": t("mode_frame"), spellcheck: "false" });
+  const send = h("button", { class: "send", "aria-label": "Search", title: "Enter" }, icon("search", 17));
+  const filtersBtn = h("button", { class: "btn btn-icon btn-ghost", "aria-label": t("filters"), title: t("filters"), "aria-expanded": "false" }, icon("sliders", 18));
+  const modes = h("div", { class: "modes", role: "radiogroup", "aria-label": t("filters") });
   const pop = h("div", { class: "popover filters-pop", hidden: true });
   const form = h("div", { class: "composer" }, ta, h("div", { class: "composer-row" }, modes, h("div", { class: "grow" }), filtersBtn, send), pop);
-  clear(root, form, h("div", { class: "hint" }, "Enter: найти. Shift+Enter: новая строка. Ctrl+K: вернуться сюда."));
+  clear(root, form, h("div", { class: "hint" }, t("composer_hint")));
 
   const fit = () => { ta.style.height = "auto"; ta.style.height = Math.min(160, ta.scrollHeight) + "px"; };
   const slider = (label, key, min, max, step, fmt = (v) => v) => {
@@ -32,27 +34,28 @@ export function mountComposer(root) {
   };
 
   function renderPop() {
-    const items = [slider("Сколько результатов", "top_k", 3, 30, 1)];
-    if (S.mode === "sound") items.push(slider("Минимальная уверенность звука", "min_prob", 0.2, 0.95, 0.05, (v) => `${Math.round(v * 100)}%`));
+    const items = [slider(t("top_k"), "top_k", 3, 30, 1)];
+    if (S.mode === "sound") items.push(slider(t("min_sound_prob"), "min_prob", 0.2, 0.95, 0.05, (v) => `${Math.round(v * 100)}%`));
     if (S.mode === "highlight") {
-      items.push(slider("Минимальная длина, с", "min_len", 1, 10, 0.5), slider("Максимальная длина, с", "max_len", 4, 60, 1));
-      items.push(h("div", { class: "field" }, h("div", { class: "row" }, h("span", { class: "lab grow" }, "Что важнее"),
-        h("button", { class: "btn btn-sm btn-ghost", onClick: () => { S.filters.weights = {}; saveUi(); renderPop(); } }, "Сбросить")),
-        h("div", { class: "weights" }, WEIGHTS.map(([k, label, def]) => {
+      items.push(slider(t("min_len_s"), "min_len", 1, 10, 0.5), slider(t("max_len_s"), "max_len", 4, 60, 1));
+      items.push(h("div", { class: "field" }, h("div", { class: "row" }, h("span", { class: "lab grow" }, t("what_matters")),
+        h("button", { class: "btn btn-sm btn-ghost", onClick: () => { S.filters.weights = {}; saveUi(); renderPop(); } }, t("reset"))),
+        h("div", { class: "weights" }, WEIGHTS.map(([k, key, def]) => {
+          const label = t(key);
           const v = S.filters.weights[k] ?? def, out = h("output", {}, v.toFixed(1));
           const r = h("input", { class: "range", type: "range", min: 0, max: 2, step: 0.1, value: v, "aria-label": label,
             onInput: () => { const x = +r.value; out.textContent = x.toFixed(1); if (Math.abs(x - def) < 1e-6) delete S.filters.weights[k]; else S.filters.weights[k] = x; saveUi(); } });
           return h("div", { class: "weight" }, h("span", {}, label), r, out);
         })),
-        h("span", { class: "sub" }, "Поощрения и штрафы складываются в счёт. Что именно дало вклад, видно в каждой карточке.")));
+        h("span", { class: "sub" }, t("weights_hint"))));
     }
-    if (S.mode === "frame") items.push(h("span", { class: "sub" }, "Лучше описывать кадр фразой, по-английски чуть точнее. У сходства нет порога «уверенно»: смотрите на порядок результатов."));
+    if (S.mode === "frame") items.push(h("span", { class: "sub" }, t("frame_hint")));
     clear(pop, ...items);
   }
   function renderModes() {
-    clear(modes, ...MODES.map(([k, label, ic]) => h("button", { class: "chip" + (S.mode === k ? " on" : ""), role: "radio", "aria-checked": String(S.mode === k),
-      onClick: () => { S.mode = k; saveUi(); emit("mode"); ta.focus(); } }, icon(ic, 12), label)));
-    ta.placeholder = PLACEHOLDER[S.mode];
+    clear(modes, ...MODES.map(([k, key, ic]) => h("button", { class: "chip" + (S.mode === k ? " on" : ""), role: "radio", "aria-checked": String(S.mode === k),
+      onClick: () => { S.mode = k; saveUi(); emit("mode"); ta.focus(); } }, icon(ic, 12), t(key))));
+    ta.placeholder = t(PLACEHOLDER[S.mode]);
     if (!pop.hidden) renderPop();
   }
   function submit() {

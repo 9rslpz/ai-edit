@@ -70,8 +70,10 @@ def matrix(media_id: str, space_id: str | None = None) -> np.ndarray | None:
 
 
 def search(con: sqlite3.Connection, query_vec: np.ndarray, media_id: str | None, top_k: int,
-           space_id: str | None = None) -> list[FrameHit]:
-    """Лучшие шоты по похожести лучшего кадра шота. query_vec: L2-нормированный float32 [d]."""
+           space_id: str | None = None, min_gap_s: float = 10.0) -> list[FrameHit]:
+    """Лучшие моменты по похожести кадра.
+    В коротких шотах берётся 1 лучший кадр на шот; в длинных планах (напр. интервью без склеек) —
+    множественные пики с шагом не ближе min_gap_s, чтобы находить все повторяющиеся действия."""
     ids = [media_id] if media_id else [r[0] for r in con.execute("SELECT DISTINCT media_id FROM shot_frames")]
     hits: list[FrameHit] = []
     for mid in ids:
@@ -88,7 +90,20 @@ def search(con: sqlite3.Connection, query_vec: np.ndarray, media_id: str | None,
         times = np.fromiter((r[1] for r in rows), dtype=np.float64, count=len(rows))
         for s in np.unique(shot_idx):
             sel = np.flatnonzero(shot_idx == s)
-            best = sel[np.argmax(scores[sel])]
-            hits.append(FrameHit(mid, int(s), float(times[best]), float(scores[best])))
+            span = float(times[sel[-1]] - times[sel[0]]) if len(sel) > 1 else 0.0
+            if span <= 25.0:
+                best = sel[np.argmax(scores[sel])]
+                hits.append(FrameHit(mid, int(s), float(times[best]), float(scores[best])))
+            else:
+                # На длинном плане: жадный NMS по времени — возвращаем все локальные пики не ближе min_gap_s
+                order = sel[np.argsort(-scores[sel])]
+                chosen_t: list[float] = []
+                for idx in order:
+                    t = float(times[idx])
+                    if all(abs(t - ct) >= min_gap_s for ct in chosen_t):
+                        chosen_t.append(t)
+                        hits.append(FrameHit(mid, int(s), t, float(scores[idx])))
+                        if len(chosen_t) >= top_k:
+                            break
     hits.sort(key=lambda h: -h.cos)
     return hits[:top_k]

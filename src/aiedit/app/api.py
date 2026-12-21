@@ -5,15 +5,16 @@
 отдаются только для файлов, добавленных в индекс.
 """
 
+import asyncio
 import logging
 import os
 import secrets
-import threading
 from contextlib import closing
 from pathlib import Path
 
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -30,7 +31,15 @@ from ..vram import models as vram_models
 log = logging.getLogger("aiedit.app")
 STATIC = Path(__file__).parent / "static"
 TOKEN = secrets.token_urlsafe(24)
-_frame_slots = threading.BoundedSemaphore(4)       # ffmpeg на миниатюры: не больше 4 одновременно
+_frame_inflight: dict[tuple[str, int, int], asyncio.Future] = {}
+_frame_sem: asyncio.Semaphore | None = None
+
+
+def _get_frame_sem() -> asyncio.Semaphore:
+    global _frame_sem
+    if _frame_sem is None:
+        _frame_sem = asyncio.Semaphore(3)
+    return _frame_sem
 
 
 class RevalidatingStatic(StaticFiles):
@@ -45,7 +54,7 @@ class RevalidatingStatic(StaticFiles):
 
 
 class SearchBody(BaseModel):
-    kind: str = Field(pattern="^(frame|speech|sound|object)$")
+    kind: str = Field(pattern="^(all|frame|speech|sound|object)$")
     query: str = ""
     media_id: str | None = None
     top_k: int = 12
@@ -69,6 +78,7 @@ class AddMediaBody(BaseModel):
 
 def create_app(pipeline: Pipeline, allowed_hosts: set[str], bridge=None) -> FastAPI:
     app = FastAPI(title="VOLUMED", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     def db():
         return closing(dbm.connect())
@@ -103,6 +113,12 @@ def create_app(pipeline: Pipeline, allowed_hosts: set[str], bridge=None) -> Fast
     @app.get("/api/health")
     def health():
         return {"app": "VOLUMED", "ok": True}
+
+    @app.get("/api/window/focus")
+    def window_focus():
+        if bridge is not None and bridge.focus():
+            return {"focused": True}
+        return {"focused": False}
 
     @app.get("/api/system")
     def system():
@@ -385,10 +401,43 @@ def create_app(pipeline: Pipeline, allowed_hosts: set[str], bridge=None) -> Fast
         with db() as con:
             return service.shot_detail(con, media_id, idx)
 
+    @app.post("/api/media/{media_id}/shots/{idx}/merge")
+    def shot_merge(media_id: str, idx: int):
+        with db() as con:
+            return {"items": service.merge_shot(con, media_id, idx)}
+
+    @app.get("/api/media/{media_id}/exclusions")
+    def exclusions_get(media_id: str):
+        with db() as con:
+            return {"items": service.excluded_list(con, media_id)}
+
+    @app.post("/api/media/{media_id}/exclusions")
+    def exclusions_add(media_id: str, body: dict):
+        with db() as con:
+            return service.exclude_moment(
+                con,
+                media_id,
+                str(body.get("kind") or "all"),
+                float(body["start"]),
+                float(body["end"]),
+                frame_time=float(body["frame_time"]) if body.get("frame_time") is not None else None,
+                query=str(body.get("query") or ""),
+            )
+
+    @app.delete("/api/media/{media_id}/exclusions")
+    def exclusions_clear(media_id: str, id: int | None = None):
+        with db() as con:
+            return {"removed": service.excluded_clear(con, media_id, excl_id=id)}
+
     @app.get("/api/media/{media_id}/signals")
     def signals(media_id: str, bins: int = 600):
         with db() as con:
             return service.signals(con, media_id, bins)
+
+    @app.get("/api/media/{media_id}/signals/mini")
+    def signals_mini(media_id: str, bins: int = 512):
+        with db() as con:
+            return service.signals_mini(con, media_id, bins)
 
     @app.get("/api/media/{media_id}/transcript")
     def transcript(media_id: str, start: float = 0.0, end: float | None = None, words: bool = False):
@@ -396,18 +445,61 @@ def create_app(pipeline: Pipeline, allowed_hosts: set[str], bridge=None) -> Fast
             return {"items": service.transcript(con, media_id, start, end, words)}
 
     @app.get("/api/media/{media_id}/frame")
-    def frame(media_id: str, t: float = 0.0, w: int = Query(360, ge=16, le=1600)):
+    async def frame(request: Request, media_id: str, t: float = 0.0, w: int = Query(360, ge=16, le=1600)):
+        if await request.is_disconnected():
+            return Response(status_code=499)
         with db() as con:
             row = con.execute("SELECT * FROM media WHERE id=?", (media_id,)).fetchone()
         if row is None:
             raise LookupError(f"нет файла с media_id={media_id}")
         if not row["width"]:
             raise ValueError("в файле нет видео")
-        if not Path(row["path"]).exists():
+        src = Path(row["path"])
+        if not src.exists():
             raise LookupError("исходного файла больше нет по прежнему пути")
-        with _frame_slots:
-            path = frames.extract_frame(media_id, Path(row["path"]), t, row["duration"], w)
-        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+        ts_ms = int(round(min(max(t, 0.0), max((row["duration"] or 0.0) - 0.05, 0.0)) * 1000))
+        cached = frames.frame_path(media_id, ts_ms / 1000.0, w)
+        headers = {
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "ETag": f'"{media_id}-{ts_ms}-{w}"',
+        }
+        if cached.exists():
+            return FileResponse(cached, media_type="image/jpeg", headers=headers)
+
+        key = (media_id, ts_ms, w)
+        fut = _frame_inflight.get(key)
+        if fut is None:
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            _frame_inflight[key] = fut
+
+            async def _extract():
+                try:
+                    async with _get_frame_sem():
+                        if await request.is_disconnected():
+                            if not fut.done():
+                                fut.cancel()
+                            return
+                        p = await asyncio.to_thread(frames.extract_frame, media_id, src, t, row["duration"], w)
+                        if not fut.done():
+                            fut.set_result(p)
+                except BaseException as exc:
+                    if not fut.done():
+                        fut.set_exception(exc)
+                finally:
+                    if _frame_inflight.get(key) is fut:
+                        _frame_inflight.pop(key, None)
+
+            asyncio.create_task(_extract())
+
+        try:
+            path = await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            return Response(status_code=499)
+        if await request.is_disconnected():
+            return Response(status_code=499)
+        return FileResponse(path, media_type="image/jpeg", headers=headers)
 
     @app.get("/api/media/{media_id}/playback")
     def playback(media_id: str):
@@ -439,6 +531,8 @@ def create_app(pipeline: Pipeline, allowed_hosts: set[str], bridge=None) -> Fast
     @app.post("/api/search")
     def search(body: SearchBody):
         with db() as con:
+            if body.kind == "all":
+                return service.smart_search(con, body.query, body.media_id, top_k=body.top_k, min_prob=body.min_prob)
             if body.kind == "frame":
                 items = service.search_frames(con, body.query, body.media_id, body.top_k)
             elif body.kind == "speech":

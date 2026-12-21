@@ -1,45 +1,48 @@
 // Боковая панель: имя, добавление видео, библиотека, монтажи, состояние системы.
 
-import { del, get, post } from "./api.js";
-import { S, on, emit, select, fail, toast, openPlan, newPlan, loadPlans, saveUi } from "./state.js";
+import { del, get, patch, post } from "./api.js";
+import { S, on, emit, select, fail, toast, dropCache, refreshMedia, openPlan, newPlan, loadPlans, saveUi } from "./state.js";
 import { h, clear, icon, fmtDur, plural, meter } from "./util.js";
 import { openAddModal, openSettings, confirmBox } from "./modals.js";
+import { getLang, setLang, t } from "./i18n.js";
 
 export function mountSidebar(root) {
   let filter = "", statusFilter = "all", sortBy = "updated_desc", queue = null;
   const list = h("div", { class: "side-scroll" });
   const queueBox = h("div");
-  const sysBtn = h("button", { class: "sys", onClick: () => openSettings("general"), title: "Настройки, модели и состояние системы" }, h("b", {}, "Настройки и система"), h("span", {}, "загрузка…"));
-  const search = h("input", { class: "input", placeholder: "Поиск по библиотеке", "aria-label": "Поиск по библиотеке", onInput: (e) => { filter = e.target.value.trim().toLowerCase(); render(); } });
-  const statusSel = h("select", { class: "select input-sm", "aria-label": "Фильтр статуса", onChange: (e) => { statusFilter = e.target.value; render(); } },
-    h("option", { value: "all" }, "Все видео"),
-    h("option", { value: "active" }, "Активные"),
-    h("option", { value: "archived" }, "Архив"),
-    h("option", { value: "missing" }, "Нет файла"),
-    h("option", { value: "stale" }, "Устарели"));
-  const sortSel = h("select", { class: "select input-sm", "aria-label": "Сортировка", onChange: (e) => { sortBy = e.target.value; render(); } },
-    h("option", { value: "updated_desc" }, "Свежие"),
-    h("option", { value: "name_asc" }, "По имени"),
-    h("option", { value: "duration_desc" }, "По длине"),
-    h("option", { value: "size_desc" }, "По размеру"));
+  const sysBtn = h("button", { class: "sys", onClick: () => openSettings("general"), title: t("settings_system") }, h("b", {}, t("settings_system")), h("span", {}, "…"));
+  const langBtn = h("button", { class: "chip", title: t("ui_lang_label"), onClick: () => setLang(getLang() === "ru" ? "en" : "ru") }, getLang().toUpperCase());
+  const search = h("input", { class: "input", placeholder: t("search_lib"), "aria-label": t("search_lib"), onInput: (e) => { filter = e.target.value.trim().toLowerCase(); render(); } });
+  const statusSel = h("select", { class: "select input-sm", "aria-label": t("library"), onChange: (e) => { statusFilter = e.target.value; render(); } },
+    h("option", { value: "all" }, t("all_videos")),
+    h("option", { value: "active" }, t("active")),
+    h("option", { value: "archived" }, t("archived")),
+    h("option", { value: "missing" }, t("missing")),
+    h("option", { value: "stale" }, t("stale")));
+  const sortSel = h("select", { class: "select input-sm", "aria-label": "Sort", onChange: (e) => { sortBy = e.target.value; render(); } },
+    h("option", { value: "updated_desc" }, t("sort_recent")),
+    h("option", { value: "name_asc" }, t("sort_name")),
+    h("option", { value: "duration_desc" }, t("sort_duration")),
+    h("option", { value: "size_desc" }, t("sort_size")));
 
   clear(root,
     h("div", { class: "brand" },
       (() => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("viewBox", "0 0 32 32"); s.setAttribute("class", "brand-mark"); s.innerHTML = '<rect x="3" y="14" width="3.6" height="9" rx="1.8"/><rect x="9" y="8" width="3.6" height="20" rx="1.8"/><rect x="15" y="3" width="3.6" height="26" rx="1.8"/><rect x="21" y="10" width="3.6" height="14" rx="1.8"/><rect x="27" y="15" width="3.6" height="6" rx="1.8"/>'; return s; })(),
       h("span", { class: "brand-word" }, "VOLUMED")),
     h("div", { class: "side-actions" },
-      h("button", { class: "btn btn-primary", onClick: () => openAddModal() }, icon("plus", 16), "Добавить видео"),
+      h("button", { class: "btn btn-primary", onClick: () => openAddModal() }, icon("plus", 16), t("add_video")),
       h("div", { class: "side-search" }, icon("search", 15), search)),
     h("div", { class: "side-filters" }, statusSel, sortSel),
     queueBox,
     list,
-    h("div", { class: "side-foot" }, sysBtn));
+    h("div", { class: "side-foot" }, sysBtn, langBtn));
 
   function mediaItem(m) {
     const running = m.job && (m.job.status === "queued" || m.job.status === "running");
     const failed = m.job && (m.job.status === "done_with_errors" || m.job.status === "interrupted");
+    const archived = (m.status || "active") === "archived";
     const stage = running ? (m.job.stages.find((s) => s.status === "running")?.stage || "в очереди") : "";
-    const el = h("div", { class: "item" + (S.sel === m.id ? " on" : ""), role: "button", tabindex: 0, title: m.path,
+    const el = h("div", { class: "item" + (S.sel === m.id ? " on" : "") + (archived ? " archived" : ""), role: "button", tabindex: 0, title: m.path,
       onClick: () => select(m.id),
       onKeydown: (e) => { if (e.key === "Enter") select(m.id); } },
       h("div", { class: "thumb" + (m.thumb ? "" : " empty"), style: m.thumb ? { backgroundImage: `url(${m.thumb})` } : {} }, !m.thumb && icon("wave", 18)),
@@ -48,12 +51,40 @@ export function mountSidebar(root) {
         h("div", { class: "meta" },
           h("span", {}, fmtDur(m.duration)),
           running ? h("span", { class: "row", style: { gap: "6px", color: "var(--blue-hi)" } }, meter(), `${Math.round(m.job.progress * 100)}%`)
-            : failed ? h("span", { style: { color: "var(--warn)" } }, "есть ошибки")
-            : !m.exists ? h("span", { style: { color: "var(--err)" } }, "файл не найден")
+            : failed ? h("span", { style: { color: "var(--warn)" } }, t("has_errors"))
+            : !m.exists ? h("span", { style: { color: "var(--err)" } }, t("file_not_found"))
+            : archived ? h("span", { style: { color: "var(--text-2)" } }, t("in_archive"))
             : m.shots ? h("span", {}, `${m.shots} ${plural(m.shots, "шот", "шота", "шотов")}`) : null)),
       h("div", { class: "acts" },
-        h("button", { class: "btn btn-icon btn-sm btn-ghost", title: "Искать только в этом видео", "aria-label": "Искать только в этом видео",
-          onClick: (e) => { e.stopPropagation(); S.scope = m.id; saveUi(); emit("scope"); } }, icon("search", 14))),
+        h("button", { class: "btn btn-icon btn-sm btn-ghost", title: t("search_only_here"), "aria-label": t("search_only_here"),
+          onClick: (e) => { e.stopPropagation(); S.scope = m.id; saveUi(); emit("scope"); } }, icon("search", 13)),
+        h("button", { class: "btn btn-icon btn-sm btn-ghost",
+          title: archived ? t("restore_library") : t("exclude_archive"),
+          "aria-label": archived ? t("restore_library") : t("exclude_archive"),
+          onClick: async (e) => {
+            e.stopPropagation();
+            const next = archived ? "active" : "archived";
+            try {
+              await patch(`/api/media/${m.id}`, { status: next });
+              dropCache(m.id);
+              await refreshMedia();
+              toast(next === "archived" ? `${m.name}: ${t("in_archive")}` : `${m.name}: ${t("active")}`);
+            } catch (err) { fail(err); }
+          } }, icon(archived ? "refresh" : "close", 13)),
+        h("button", { class: "btn btn-icon btn-sm btn-ghost btn-danger", title: t("remove_library"), "aria-label": t("remove_library"),
+          onClick: async (e) => {
+            e.stopPropagation();
+            if (!(await confirmBox(t("remove_library"), m.name, t("remove")))) return;
+            try {
+              await del(`/api/media/${m.id}`);
+              if (S.sel === m.id) S.sel = null;
+              if (S.scope === m.id) { S.scope = null; saveUi(); emit("scope"); }
+              dropCache(m.id);
+              await refreshMedia();
+              emit("sel");
+              toast(`«${m.name}» убрано из библиотеки`);
+            } catch (err) { fail(err); }
+          } }, icon("trash", 13))),
       running && h("div", { class: "bar", title: stage }, h("i", { style: { width: `${Math.max(4, m.job.progress * 100)}%` } })));
     return el;
   }
@@ -75,11 +106,11 @@ export function mountSidebar(root) {
     const active = queue.items.find((x) => x.status === "running") || queue.items[0];
     clear(queueBox, h("div", { class: "queue-bar" },
       queue.paused ? icon("pause", 13) : meter(),
-      h("span", { class: "grow trunc" }, queue.paused ? "Очередь на паузе" : `Очередь: ${queue.items.length}${active?.stage ? ` · ${active.stage}` : ""}`),
-      h("button", { class: "btn btn-icon btn-sm btn-ghost", title: queue.paused ? "Продолжить" : "Пауза",
+      h("span", { class: "grow trunc" }, queue.paused ? t("queue_paused") : `${t("queue_count")} ${queue.items.length}${active?.stage ? ` · ${active.stage}` : ""}`),
+      h("button", { class: "btn btn-icon btn-sm btn-ghost", title: queue.paused ? t("resume") : t("pause"),
         onClick: async () => { try { await post(queue.paused ? "/api/queue/resume" : "/api/queue/pause", {}); await pollQueue(); } catch (e) { fail(e); } } }, icon(queue.paused ? "play" : "pause", 12)),
-      active && h("button", { class: "btn btn-icon btn-sm btn-ghost btn-danger", title: "Отменить текущее задание",
-        onClick: async () => { try { await post(`/api/queue/${active.job_id}/cancel`, {}); toast("Запрос на отмену отправлен"); await pollQueue(); } catch (e) { fail(e); } } }, icon("close", 12))));
+      active && h("button", { class: "btn btn-icon btn-sm btn-ghost btn-danger", title: t("cancel_job"),
+        onClick: async () => { try { await post(`/api/queue/${active.job_id}/cancel`, {}); await pollQueue(); } catch (e) { fail(e); } } }, icon("close", 12))));
   }
 
   async function pollQueue() {
@@ -100,19 +131,22 @@ export function mountSidebar(root) {
     if (sig === lastSig) return;
     lastSig = sig;
     clear(list,
-      h("div", { class: "side-head" }, h("span", {}, "Библиотека"), S.scope && h("button", { class: "chip on", title: "Сбросить область поиска", onClick: () => { S.scope = null; saveUi(); emit("scope"); } }, "поиск только здесь ", icon("close", 11))),
-      items.length ? items.map(mediaItem) : h("div", { class: "empty-note" }, S.media.length ? "Ничего не найдено." : "Пока пусто. Добавьте видео, и здесь появится его разбор."),
-      h("div", { class: "side-head" }, h("span", {}, "Монтажи"),
-        h("button", { class: "btn btn-icon btn-sm btn-ghost", title: "Новый монтаж", "aria-label": "Новый монтаж", onClick: async () => { try { await newPlan(""); S.insp = "plan"; S.inspOff = false; emit("insp"); } catch (e) { fail(e); } } }, icon("plus", 14))),
-      S.plans.length ? S.plans.map(planItem) : h("div", { class: "empty-note" }, "Монтаж собирается из найденных моментов: нажмите «В монтаж» в любой карточке."));
+      h("div", { class: "side-head" }, h("span", {}, t("library")),
+        h("div", { class: "row", style: { gap: "4px" } },
+          S.scope && h("button", { class: "chip on", title: t("all_videos"), onClick: () => { S.scope = null; saveUi(); emit("scope"); } }, "×"),
+          h("button", { class: "btn btn-icon btn-sm btn-ghost", title: t("add_video"), "aria-label": t("add_video"), onClick: () => openAddModal() }, icon("plus", 14)))),
+      items.length ? items.map(mediaItem) : h("div", { class: "empty-note" }, S.media.length ? t("not_found") : t("empty_lib")),
+      h("div", { class: "side-head" }, h("span", {}, t("plans")),
+        h("button", { class: "btn btn-icon btn-sm btn-ghost", title: t("new_plan"), "aria-label": t("new_plan"), onClick: async () => { try { await newPlan(""); S.insp = "plan"; S.inspOff = false; emit("insp"); } catch (e) { fail(e); } } }, icon("plus", 14))),
+      S.plans.length ? S.plans.map(planItem) : h("div", { class: "empty-note" }, t("empty_plans")));
   }
 
   async function sys() {
     try {
       S.system = await get("/api/system");
       const g = S.system.gpu;
-      clear(sysBtn, h("b", {}, g ? g.name.replace("NVIDIA GeForce ", "") : "Видеокарта не найдена"),
-        h("span", {}, g ? `свободно ${(g.vram_free / 2 ** 30).toFixed(1)} из ${(g.vram_total / 2 ** 30).toFixed(0)} ГБ · настройки` : "настройки и модели"));
+      clear(sysBtn, h("b", {}, g ? g.name.replace("NVIDIA GeForce ", "") : t("gpu_not_found")),
+        h("span", {}, g ? `${(g.vram_free / 2 ** 30).toFixed(1)} / ${(g.vram_total / 2 ** 30).toFixed(0)} GB · ${t("settings_and_models")}` : t("settings_and_models")));
     } catch { /* не критично */ }
   }
 

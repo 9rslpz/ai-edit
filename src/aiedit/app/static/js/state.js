@@ -7,8 +7,8 @@ export const S = {
   media: [], byId: {},
   scope: null,            // media_id, по которому ищем; null = по всем видео
   sel: null,              // видео в плеере
-  detail: {}, shots: {}, signals: {}, shotInfo: {},
-  turns: [], mode: "frame",
+  detail: {}, shots: {}, signals: {}, signalsMini: {}, shotInfo: {},
+  turns: [], mode: "all",
   filters: { top_k: 12, min_prob: 0.4, min_len: 2, max_len: 12, weights: {} },
   insp: "player", sideOff: false, inspOff: false,
   plans: [], plan: null,   // plan: { id, name, plan:{...}, report }
@@ -56,14 +56,19 @@ export const fail = (e) => toast(e?.message || String(e), "err");
 
 // ---- библиотека ----
 let pollTimer = null;
+let lastMediaSig = "";
 export async function refreshMedia() {
   try {
     const { items } = await get("/api/media");
-    S.media = items;
-    S.byId = Object.fromEntries(items.map((m) => [m.id, m]));
-    if (S.scope && !S.byId[S.scope]) S.scope = null;
-    if (S.sel && !S.byId[S.sel]) S.sel = null;
-    emit("media");
+    const sig = JSON.stringify(items.map((m) => [m.id, m.status, m.shots, m.exists, m.language, m.derived_bytes, (m.stale_stages || []).length, m.tags?.length, m.job && [m.job.id, m.job.status, Math.round(m.job.progress * 100)]]));
+    if (sig !== lastMediaSig) {
+      lastMediaSig = sig;
+      S.media = items;
+      S.byId = Object.fromEntries(items.map((m) => [m.id, m]));
+      if (S.scope && !S.byId[S.scope]) S.scope = null;
+      if (S.sel && !S.byId[S.sel]) S.sel = null;
+      emit("media");
+    }
   } catch (e) { console.warn(e); }
   schedulePoll();
 }
@@ -73,12 +78,27 @@ function schedulePoll() {
   pollTimer = setTimeout(refreshMedia, busy ? 1500 : 12000);
 }
 
-// данные по видео подгружаются по требованию и кешируются; после пересчёта сбрасываются
-export function dropCache(id) { delete S.detail[id]; delete S.shots[id]; delete S.signals[id]; for (const k of Object.keys(S.shotInfo)) if (k.startsWith(id + ":")) delete S.shotInfo[k]; }
+// Гранулярный сброс кеша по доменам (по умолчанию все домены, кроме signalsMini при правке шотов)
+export function invalidateMedia(id, domains = ["detail", "shots", "signals", "signalsMini", "shotInfo"]) {
+  for (const d of domains) {
+    if (d === "shotInfo") {
+      for (const k of Object.keys(S.shotInfo)) if (k.startsWith(id + ":")) delete S.shotInfo[k];
+    } else if (S[d]) {
+      delete S[d][id];
+    }
+  }
+}
+export function dropCache(id) { invalidateMedia(id); }
+
 export async function ensure(kind, id) {
   const store = S[kind];
   if (store[id]) return store[id];
-  const path = { detail: `/api/media/${id}`, shots: `/api/media/${id}/shots`, signals: `/api/media/${id}/signals?bins=700` }[kind];
+  const path = {
+    detail: `/api/media/${id}`,
+    shots: `/api/media/${id}/shots`,
+    signals: `/api/media/${id}/signals?bins=700`,
+    signalsMini: `/api/media/${id}/signals/mini?bins=512`,
+  }[kind];
   const data = await get(path);
   store[id] = kind === "shots" ? data.items : data;
   return store[id];

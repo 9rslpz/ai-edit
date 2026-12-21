@@ -15,12 +15,12 @@ from ..media import Media, frames_at
 from ..vram import models
 from .base import Analyzer
 
-MAX_FRAMES_PER_SHOT = 60
+MAX_FRAMES_PER_SHOT = 3600
 
 
 def frame_times(start: float, end: float) -> list[float]:
     """Моменты кадров шота: короткий (<1 с) один в середине, средний (<4 с) на 15/50/85%,
-    длинный по кадру на каждые ~2 с."""
+    длинный — по кадру каждые ~1,5 с (чтобы не терять короткие действия на длинных планах)."""
     d = end - start
     if d < 1.0:
         fr = [0.5]
@@ -85,7 +85,7 @@ def encode_text(model, processor, texts: list[str]) -> np.ndarray:
 
 class Embed(Analyzer):
     name = "embed"
-    version = "1"
+    version = "2"
     needs_vram_mb = 2500
     depends_on = ["proxy", "shots"]
 

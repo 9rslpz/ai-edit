@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .. import config
+from .. import config, models_registry, settings as settings_mod
 from ..media import Media, MediaError, iter_frames, video_pts
 from ..vram import models
 from .base import Analyzer
@@ -148,7 +148,9 @@ def detect(path, low_memory: bool = False) -> Detection:
     prev = (torch.are_deterministic_algorithms_enabled(), torch.backends.cudnn.deterministic,
             torch.backends.cudnn.benchmark)
     try:
-        model, args, tn = models.get("shots", _load)
+        s = settings_mod.get_settings()
+        spec = models_registry.active_spec("shots_primary")
+        model, args, tn = models.get(spec.id if spec else "shots", _load, slot="shots_primary", caller="pipeline")
         w, h = args.process_width, args.process_height
         chunk = config.SHOT_CHUNK_FRAMES // (4 if low_memory else 1)
         ov = config.SHOT_CHUNK_OVERLAP
@@ -157,13 +159,14 @@ def detect(path, low_memory: bool = False) -> Detection:
         cuts: list[dict] = []
         probs: list[np.ndarray] = []
         total = 0
+        shot_overlap = s.analysis.shot_overlap
         for first, frames, last in iter_frames(path, w, h, chunk, ov):
             n = len(frames)
             lo = first if first == 0 else first + half                  # «свои» кадры куска: [lo, hi)
             hi = first + n if last else first + n - (ov - half)
             total = first + n
 
-            ranges, intra, inter = _run_on_numpy(frames, model, args, config.SHOT_OVERLAP)
+            ranges, intra, inter = _run_on_numpy(frames, model, args, shot_overlap)
             for (a, _), i1, i2 in zip(ranges[1:], intra[1:], inter[1:]):   # первый сегмент куска искусственный
                 if lo < first + a <= hi:
                     cuts.append({"pos": first + a, "intra_label": i1, "inter_label": i2})
@@ -186,16 +189,19 @@ class Shots(Analyzer):
     needs_vram_mb = 800
 
     def cache_version(self, media: Media) -> str:
-        # сверка детекторов зависит от порога и допуска: поменял в config.py, стадия пересчитается
-        return f"{self.version}:{config.TRANSNET_THRESHOLD}:{config.AGREE_TOL_FRAMES}"
+        s = settings_mod.get_settings()
+        p = models_registry.active_spec("shots_primary")
+        sec = models_registry.active_spec("shots_secondary")
+        return f"{self.version}:{p.cache_fingerprint if p else 'omni'}:{sec.cache_fingerprint if sec else 'tn'}:{s.analysis.shot_threshold}:{config.AGREE_TOL_FRAMES}"
 
     def skip_reason(self, media: Media) -> str | None:
         return None if media.width else "в файле нет видео"
 
     def run(self, media: Media, db: sqlite3.Connection, low_memory: bool = False) -> None:
+        s = settings_mod.get_settings()
         probe = json.loads(db.execute("SELECT probe_json FROM media WHERE id=?", (media.id,)).fetchone()[0])
-        video = next(s for s in probe["streams"] if s["codec_type"] == "video"
-                     and not s.get("disposition", {}).get("attached_pic"))
+        video = next(st for st in probe["streams"] if st["codec_type"] == "video"
+                     and not st.get("disposition", {}).get("attached_pic"))
         t0 = float(probe["format"].get("start_time") or 0.0)
 
         det = detect(media.path, low_memory)
@@ -203,7 +209,7 @@ class Shots(Analyzer):
         if not clock.exact:
             log.warning("%s: кадров декодировано %d, pts %s: время по fps", media.id, det.n_frames, "не совпали")
         shots, flags = assemble(det.ranges, det.intra, det.inter, det.transnet, det.n_frames,
-                                config.TRANSNET_THRESHOLD, config.AGREE_TOL_FRAMES)
+                                s.analysis.shot_threshold, config.AGREE_TOL_FRAMES)
 
         rows = []
         for idx, s in enumerate(shots):

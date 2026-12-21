@@ -36,10 +36,11 @@ def load_yolo():
 
 
 def summarize(frames: list[tuple[float, list[tuple[str, float, float, int | None]]]], shot_idx: int,
-              next_track_id: int) -> tuple[list[tuple], list[tuple], int]:
+              next_track_id: int, min_area: float | None = None) -> tuple[list[tuple], list[tuple], int]:
     """Кадры одного шота -> (треки, сводка по классам, следующий свободный номер трека).
     frames: [(время, [(класс, площадь, уверенность, id трека или None)])]. Фильтр шума: класс или трек должны
     встретиться хотя бы в 2 кадрах (в шоте из 1–3 кадров достаточно одного, если уверенность ≥ 0.5)."""
+    area_thr = config.OBJECT_MIN_AREA if min_area is None else min_area
     n = len(frames)
     need = 1 if n <= 3 else 2
     tracks: dict[tuple, Track] = {}
@@ -50,7 +51,7 @@ def summarize(frames: list[tuple[float, list[tuple[str, float, float, int | None
     for t, dets in frames:
         here: dict[str, int] = defaultdict(int)
         for label, area, conf, tid in dets:
-            if area < config.OBJECT_MIN_AREA:
+            if area < area_thr:
                 continue
             here[label] += 1
             areas[label].append(area)
@@ -108,8 +109,13 @@ class Objects(Analyzer):
         def flush():
             nonlocal next_id
             if cur_shot >= 0:
-                r, s, next_id = summarize(cur_frames, cur_shot, next_id)
-                track_rows.extend(r), summary_rows.extend(s)
+                r, sm, next_id = summarize(cur_frames, cur_shot, next_id, min_area=s.analysis.object_min_area)
+                track_rows.extend(r), summary_rows.extend(sm)
+
+        obj_conf = s.analysis.object_conf
+        import torch as _torch
+        use_half = _torch.cuda.is_available()
+        device = 0 if use_half else "cpu"
 
         for t, frame in iter_video_frames(media.dir / "proxy.mp4"):
             idx = max(0, bisect.bisect_right(starts, t + 1e-6) - 1)
@@ -121,8 +127,8 @@ class Objects(Analyzer):
             trackers = getattr(getattr(model, "predictor", None), "trackers", None)
             if first and trackers:
                 trackers[0].reset()
-            res = model.track(frame[:, :, ::-1], persist=True, tracker=config.YOLO_TRACKER, conf=config.YOLO_CONF,
-                              imgsz=imgsz, verbose=False)[0]
+            res = model.track(frame[:, :, ::-1], persist=True, tracker=config.YOLO_TRACKER, conf=obj_conf,
+                              imgsz=imgsz, device=device, half=use_half, verbose=False)[0]
             dets = []
             if res.boxes is not None and len(res.boxes):
                 ids = res.boxes.id.int().tolist() if res.boxes.id is not None else [None] * len(res.boxes)

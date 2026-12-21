@@ -1,6 +1,39 @@
 // Мелкие помощники: создание элементов, форматирование времени, иконки.
 
 const PROPS = new Set(["value", "checked", "disabled", "selected", "scrollTop", "indeterminate"]);
+const _cleanups = new WeakMap();
+
+export function onCleanup(el, fn) {
+  if (!el || typeof fn !== "function") return fn;
+  let set = _cleanups.get(el);
+  if (!set) {
+    set = new Set();
+    _cleanups.set(el, set);
+    el.setAttribute("data-cu", "");
+  }
+  set.add(fn);
+  return fn;
+}
+
+export function disposeTree(root) {
+  if (!root || root.nodeType !== 1) return;
+  const run = (node) => {
+    const set = _cleanups.get(node);
+    if (!set) return;
+    for (const fn of set) {
+      try { fn(); } catch (e) { console.error("cleanup error", e); }
+    }
+    _cleanups.delete(node);
+  };
+  if (root.hasAttribute("data-cu")) run(root);
+  for (const node of root.querySelectorAll("[data-cu]")) run(node);
+}
+
+export function removeNode(el) {
+  if (!el) return;
+  disposeTree(el);
+  el.remove();
+}
 
 export function h(tag, props, ...children) {
   const el = document.createElement(tag);
@@ -25,9 +58,40 @@ function add(el, children) {
 }
 
 export function clear(el, ...children) {
+  for (const child of el.children) disposeTree(child);
   el.replaceChildren();
   add(el, children);
   return el;
+}
+
+export function reconcileKeyed(parent, items, getKey, createEl, updateEl) {
+  const existing = new Map();
+  for (const child of parent.children) {
+    if (child._key !== undefined) existing.set(child._key, child);
+  }
+  const nextKeys = new Set();
+  const ordered = new Array(items.length);
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const key = getKey(item, i);
+    nextKeys.add(key);
+    let el = existing.get(key);
+    if (!el) {
+      el = createEl(item);
+      el._key = key;
+    } else if (updateEl) {
+      updateEl(el, item);
+    }
+    ordered[i] = el;
+  }
+  for (const [key, el] of existing) {
+    if (!nextKeys.has(key)) removeNode(el);
+  }
+  for (let i = 0; i < ordered.length; i++) {
+    const want = ordered[i];
+    const cur = parent.children[i];
+    if (cur !== want) parent.insertBefore(want, cur || null);
+  }
 }
 
 export const $ = (sel, root = document) => root.querySelector(sel);

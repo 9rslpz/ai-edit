@@ -262,6 +262,20 @@ MIGRATIONS = [
     );
     CREATE INDEX idx_media_status ON media(status);
     """,
+    # v11: исключение неверных моментов пользователем (учитывается при поиске и подборе в этом проекте)
+    """
+    CREATE TABLE excluded_moments (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        media_id   TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+        kind       TEXT NOT NULL,
+        start      REAL NOT NULL,
+        end        REAL NOT NULL,
+        frame_time REAL,
+        query      TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL
+    );
+    CREATE INDEX idx_excluded_media ON excluded_moments(media_id, kind);
+    """,
 ]
 
 

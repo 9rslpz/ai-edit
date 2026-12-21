@@ -19,14 +19,21 @@ SR = config.AUDIO_SR
 
 def load_ced():
     import onnxruntime as ort
+    import torch  # noqa: F401  onnxruntime берёт CUDA/cuDNN DLL из torch
     from huggingface_hub import hf_hub_download
 
+    s = settings_mod.get_settings()
+    providers = s.analysis.onnx_providers or ["CUDAExecutionProvider", "CPUExecutionProvider"]
     cfg = json.load(open(hf_hub_download(config.CED_REPO, "config.json"), encoding="utf-8"))
     labels = [cfg["id2label"][str(i)] for i in range(len(cfg["id2label"]))]
+    onnx_path = hf_hub_download(config.CED_REPO, "model.onnx")
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
-    sess = ort.InferenceSession(hf_hub_download(config.CED_REPO, "model.onnx"), sess_options=opts,
-                                providers=["CPUExecutionProvider"])
+    try:
+        sess = ort.InferenceSession(onnx_path, sess_options=opts, providers=providers)
+    except Exception:
+        # Автоматический fallback на CPU, если CUDA недоступен или не хватает VRAM
+        sess = ort.InferenceSession(onnx_path, sess_options=opts, providers=["CPUExecutionProvider"])
     return sess, labels
 
 

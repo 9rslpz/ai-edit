@@ -67,6 +67,7 @@ class GeneralSettings(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     offline_mode: bool = True
+    ui_lang: Literal["ru", "en"] = "ru"
     default_lang: Literal["auto", "ru", "en"] = "auto"
     models_dir_nvme: str = Field(default_factory=_default_models_dir)
     models_dir_hdd: str = Field(default_factory=_default_models_llm_dir)

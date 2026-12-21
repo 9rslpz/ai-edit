@@ -259,6 +259,15 @@ class Pipeline:
         else:
             has_errors = con.execute("SELECT 1 FROM job_stages WHERE job_id=? AND status='error'", (job_id,)).fetchone()
             final = "done_with_errors" if has_errors else "done"
+        # Обновляем размер производных файлов media_dir в БД, если включено auto_calc_disk_usage
+        if settings_mod.get_settings().library.auto_calc_disk_usage:
+            try:
+                d = media.dir
+                total = sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) if d.is_dir() else 0
+                with con:
+                    con.execute("UPDATE media SET derived_bytes=? WHERE id=?", (total, media.id))
+            except OSError:
+                pass
         with con:
             con.execute("UPDATE jobs SET status=?, finished_at=? WHERE id=?", (final, time.time(), job_id))
 
@@ -306,6 +315,14 @@ class Pipeline:
             models.release()
         t1 = time.time()
         slot_name = _STAGE_TO_SLOT.get(a.name)
+        if a.name == "asr":
+            # Выбираем фактический слот по реально использованной модели в asr_chunks
+            lang_row = con.execute(
+                "SELECT lang, COUNT(*) AS c FROM asr_chunks WHERE media_id=? GROUP BY lang ORDER BY c DESC LIMIT 1",
+                (media.id,),
+            ).fetchone()
+            dominant = lang_row[0] if lang_row else media.language
+            slot_name = "asr_ru" if dominant == "ru" else "asr_other"
         spec = models_registry.active_spec(slot_name) if slot_name else None  # type: ignore[arg-type]
         model_id = spec.id if spec else a.name
         fp = spec.cache_fingerprint if spec else version
