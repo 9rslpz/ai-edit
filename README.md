@@ -15,7 +15,7 @@ https://github.com/user-attachments/assets/a1cce0b0-6a4b-4c6e-b4bd-c471b669b606
 - **VOLUMED** — приложение для Windows с окном в стиле современных ИИ-приложений: библиотека, поиск в чат-ленте, плеер, монтаж, экспорт в Premiere.
 - **MCP-сервер `video-index`** — те же данные текстом для Claude (Code и Desktop). Сервер от Claude не зависит: приложение работает само.
 
-ТЗ: [docs/AI_EDIT_SPEC.md](docs/AI_EDIT_SPEC.md). Расхождения с ТЗ, решения и замеры: [docs/DEVIATIONS.md](docs/DEVIATIONS.md).
+Решения и замеры производительности: [docs/DEVIATIONS.md](docs/DEVIATIONS.md).
 
 ## Запуск приложения
 
