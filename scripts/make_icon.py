@@ -1,4 +1,4 @@
-"""Рисует значок VOLUMED (синяя буква V на чёрной плитке, как favicon.svg) и сохраняет scripts/volumed-v.ico.
+"""Рисует значок VOLUMED (строгий монохромный геометрический V в стиле Palantir) и сохраняет scripts/volumed-v.ico.
 
     python scripts/make_icon.py            пересобрать volumed-v.ico
     python scripts/make_icon.py --png out.png    ещё и сохранить картинку 256 px для просмотра
@@ -11,9 +11,10 @@ from PIL import Image, ImageDraw
 
 OUT = Path(__file__).parent / "volumed-v.ico"
 SIZES = [16, 24, 32, 48, 64, 128, 256]
-BLACK, EDGE, BLUE = (0, 0, 0, 255), (28, 38, 62, 255), (77, 124, 255, 255)
-V = [(8.2, 7.5), (16.0, 25.0), (23.8, 7.5)]     # вершины буквы в сетке 32 x 32
-STROKE = 5.4                                    # толщина штриха в той же сетке
+BG = (9, 11, 14, 255)
+EDGE = (42, 47, 58, 255)
+BLUE = (77, 124, 255, 255)
+STEEL = (130, 140, 158, 255)
 
 
 def draw(size: int) -> Image.Image:
@@ -22,14 +23,24 @@ def draw(size: int) -> Image.Image:
     u = s / 32
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    # тонкая светлая кромка, чтобы чёрная плитка не сливалась с тёмной панелью задач
-    d.rounded_rectangle((0, 0, s - 1, s - 1), radius=7 * u, fill=EDGE)
-    d.rounded_rectangle((0.7 * u, 0.7 * u, s - 1 - 0.7 * u, s - 1 - 0.7 * u), radius=6.3 * u, fill=BLACK)
-    pts = [(x * u, y * u) for x, y in V]
-    d.line(pts, fill=BLUE, width=round(STROKE * u), joint="curve")
-    r = STROKE * u / 2
-    for x, y in (pts[0], pts[-1]):              # скруглённые концы штрихов
-        d.ellipse((x - r, y - r, x + r, y + r), fill=BLUE)
+    # строгая обсидиановая плитка с тонкой стальной кромкой
+    d.rounded_rectangle((0, 0, s - 1, s - 1), radius=4.2 * u, fill=EDGE)
+    d.rounded_rectangle((0.8 * u, 0.8 * u, s - 1 - 0.8 * u, s - 1 - 0.8 * u), radius=3.6 * u, fill=BG)
+
+    # острый геометрический V без скруглённых концов
+    v_poly = [
+        (7.0 * u, 7.0 * u),
+        (11.0 * u, 7.0 * u),
+        (16.0 * u, 19.2 * u),
+        (21.0 * u, 7.0 * u),
+        (25.0 * u, 7.0 * u),
+        (17.7 * u, 23.0 * u),
+        (14.3 * u, 23.0 * u),
+    ]
+    d.polygon(v_poly, fill=BLUE)
+
+    # строгая базовая риска под вершиной (визуальный якорь)
+    d.rectangle((10.5 * u, 25.4 * u, 21.5 * u, 27.2 * u), fill=STEEL)
     return img.resize((size, size), Image.LANCZOS)
 
 

@@ -683,8 +683,18 @@ export const fmtObj = (o) => {
 };
 export const fmtSound = (e) => (getLang() === "en" ? (e.label || e.ru) : (e.ru || e.label));
 export const fmtMotion = (m) => (getLang() === "en" ? (m?.word_en || m?.word || "") : (m?.word || ""));
+export const fmtHitTitle = (hit) => {
+  if (getLang() === "en" && hit.label) return hit.label;
+  return hit.title || hit.shot_id || "";
+};
 export const fmtScoreText = (hit) => {
   const s = hit.score_text || "";
   if (getLang() !== "en") return s;
-  return s.replace(/^сходство /, "sim ").replace(/^совпадение /, "match ").replace(/ кадра$/, " frame");
+  return s
+    .replace(/^сходство /, "sim ")
+    .replace(/^совпадение /, "match ")
+    .replace(/^крупно,/, "large,")
+    .replace(/^средне,/, "medium,")
+    .replace(/^мелко,/, "small,")
+    .replace(/ кадра$/, " frame");
 };

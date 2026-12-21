@@ -107,13 +107,15 @@ export function fmtT(s, digits = 2) {
 }
 export function fmtDur(s) {
   if (s == null) return "";
-  if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)} с`;
+  const isEn = document.documentElement.lang === "en";
+  if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)}${isEn ? "s" : " с"}`;
   const t = Math.round(s), h2 = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
   return h2 ? `${h2}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${m}:${String(sec).padStart(2, "0")}`;
 }
 export function fmtBytes(n) {
   if (n == null) return "";
-  const u = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+  const isEn = document.documentElement.lang === "en";
+  const u = isEn ? ["B", "KB", "MB", "GB", "TB"] : ["Б", "КБ", "МБ", "ГБ", "ТБ"];
   let i = 0;
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)} ${u[i]}`;

@@ -54,7 +54,7 @@ export function mountSidebar(root) {
             : failed ? h("span", { style: { color: "var(--warn)" } }, t("has_errors"))
             : !m.exists ? h("span", { style: { color: "var(--err)" } }, t("file_not_found"))
             : archived ? h("span", { style: { color: "var(--text-2)" } }, t("in_archive"))
-            : m.shots ? h("span", {}, `${m.shots} ${plural(m.shots, "шот", "шота", "шотов")}`) : null)),
+            : m.shots ? h("span", {}, getLang() === "en" ? `${m.shots} ${m.shots === 1 ? "shot" : "shots"}` : `${m.shots} ${plural(m.shots, "шот", "шота", "шотов")}`) : null)),
       h("div", { class: "acts" },
         h("button", { class: "btn btn-icon btn-sm btn-ghost", title: t("search_only_here"), "aria-label": t("search_only_here"),
           onClick: (e) => { e.stopPropagation(); S.scope = m.id; saveUi(); emit("scope"); } }, icon("search", 13)),
@@ -95,7 +95,7 @@ export function mountSidebar(root) {
       onKeydown: (e) => { if (e.key === "Enter") e.currentTarget.click(); } },
       h("div", { class: "thumb empty", style: { width: "34px", height: "34px", borderRadius: "9px" } }, icon("scissors", 16)),
       h("div", { style: { minWidth: 0 } }, h("div", { class: "name trunc" }, p.name),
-        h("div", { class: "meta" }, h("span", {}, `${p.clips} ${plural(p.clips, "клип", "клипа", "клипов")}`), p.duration ? h("span", {}, fmtDur(p.duration)) : null)),
+        h("div", { class: "meta" }, h("span", {}, getLang() === "en" ? `${p.clips} ${p.clips === 1 ? "clip" : "clips"}` : `${p.clips} ${plural(p.clips, "клип", "клипа", "клипов")}`), p.duration ? h("span", {}, fmtDur(p.duration)) : null)),
       h("div", { class: "acts" }, h("button", { class: "btn btn-icon btn-sm btn-ghost btn-danger", title: "Удалить монтаж", "aria-label": "Удалить монтаж",
         onClick: async (e) => { e.stopPropagation(); if (!(await confirmBox(`Удалить монтаж «${p.name}»?`, "Файлы видео не пострадают.", "Удалить"))) return;
           try { await del(`/api/plans/${p.id}`); if (S.plan?.id === p.id) S.plan = null; await loadPlans(); emit("plan"); } catch (err) { fail(err); } } }, icon("trash", 14))));

@@ -3,10 +3,10 @@
 import { post, put } from "./api.js";
 import { S, on, emit, toast, fail, newPlan, select } from "./state.js";
 import { h, clear, icon, fmtT, fmtDur, plural, debounce, clamp } from "./util.js";
-import { t } from "./i18n.js";
+import { t, getLang } from "./i18n.js";
 
-const FPS = [[23.976023976, "23,976"], [24, "24"], [25, "25"], [29.97002997, "29,97"], [30, "30"], [50, "50"], [59.94005994, "59,94"], [60, "60"]];
-const SIZES = [[1920, 1080, "1920×1080 горизонтальное"], [1080, 1920, "1080×1920 вертикальное"], [1080, 1080, "1080×1080 квадрат"], [1280, 720, "1280×720"], [3840, 2160, "3840×2160 (4K)"]];
+const FPS = [[23.976023976, "23,976", "23.976"], [24, "24", "24"], [25, "25", "25"], [29.97002997, "29,97", "29.97"], [30, "30", "30"], [50, "50", "50"], [59.94005994, "59,94", "59.94"], [60, "60", "60"]];
+const SIZES = [[1920, 1080, "1920×1080 горизонтальное", "1920×1080 landscape"], [1080, 1920, "1080×1920 вертикальное", "1080×1920 vertical"], [1080, 1080, "1080×1080 квадрат", "1080×1080 square"], [1280, 720, "1280×720", "1280×720"], [3840, 2160, "3840×2160 (4K)", "3840×2160 (4K)"]];
 const COLORS = { yellow: "#d9c562", red: "#e27882", green: "#7fd1a0", blue: "#4d7cff", purple: "#a78bfa", cyan: "#67d4e0", orange: "#e0a062", white: "#e7ecf4" };
 
 // ---- сохранение и проверка ----
@@ -106,10 +106,11 @@ export function mountPlanTab(root) {
     for (const [list, k] of [[rep?.warnings, "w"], [rep?.errors, "e"]]) for (const m of list || []) { const g = /клип (\d+)/.exec(m); if (g) sev[+g[1] - 1] = k === "e" || sev[+g[1] - 1] === "e" ? "e" : "w"; }
 
     const nameIn = h("input", { class: "input", value: plan.name, "aria-label": "Название монтажа", onInput: (e) => { plan.name = e.target.value; P.name = e.target.value; changed(); } });
-    const fps = h("select", { class: "select", "aria-label": "Частота кадров", onChange: (e) => { plan.fps = +e.target.value; changed(); } },
-      FPS.map(([v, l]) => h("option", { value: v, selected: Math.abs(v - plan.fps) < 0.01 }, `${l} к/с`)));
-    const size = h("select", { class: "select", "aria-label": "Размер кадра", onChange: (e) => { const [w, hh] = e.target.value.split("x"); plan.width = +w; plan.height = +hh; changed(); } },
-      SIZES.map(([w, hh, l]) => h("option", { value: `${w}x${hh}`, selected: w === plan.width && hh === plan.height }, l)));
+    const isEn = getLang() === "en";
+    const fps = h("select", { class: "select", "aria-label": isEn ? "Frame rate" : "Частота кадров", onChange: (e) => { plan.fps = +e.target.value; changed(); } },
+      FPS.map(([v, lRu, lEn]) => h("option", { value: v, selected: Math.abs(v - plan.fps) < 0.01 }, isEn ? `${lEn} fps` : `${lRu} к/с`)));
+    const size = h("select", { class: "select", "aria-label": isEn ? "Frame size" : "Размер кадра", onChange: (e) => { const [w, hh] = e.target.value.split("x"); plan.width = +w; plan.height = +hh; changed(); } },
+      SIZES.map(([w, hh, lRu, lEn]) => h("option", { value: `${w}x${hh}`, selected: w === plan.width && hh === plan.height }, isEn ? lEn : lRu)));
 
     const clips = lay.length ? lay.map(({ c, start, end }, i) => {
       const m = S.byId[c.media_id];
@@ -147,9 +148,47 @@ export function mountPlanTab(root) {
       lay.length > 1 ? changed() : toast("Для стыков нужно хотя бы два клипа.");
     };
 
+    const fmtPlanMsg = (m) => {
+      if (!isEn) return m;
+      return String(m)
+        .replace(/^клип (\d+)/i, "Clip $1")
+        .replace(/кадр (\d+×\d+) не равен (\d+×\d+) — будет масштабирование/gi, "frame $1 differs from $2 — will scale")
+        .replace(/кадр (\d+x\d+) не равен (\d+x\d+) — будет масштабирование/gi, "frame $1 differs from $2 — will scale")
+        .replace(/будет масштабирование/gi, "will scale")
+        .replace(/не равен/gi, "differs from")
+        .replace(/кадр /gi, "frame ")
+        .replace(/начало режет слово/gi, "in-point cuts mid-word")
+        .replace(/конец режет слово/gi, "out-point cuts mid-word")
+        .replace(/найдёт ближайшую паузу/gi, "finds nearest pause")
+        .replace(/короткий клип/gi, "short clip")
+        .replace(/рез на середине слова/gi, "cut mid-word")
+        .replace(/обрывает слово/gi, "cuts mid-word")
+        .replace(/начинается посреди слова/gi, "starts mid-word")
+        .replace(/заканчивается посреди слова/gi, "ends mid-word")
+        .replace(/перекрывается с/gi, "overlaps with")
+        .replace(/повтор отрезка/gi, "duplicate segment")
+        .replace(/выходит за пределы/gi, "out of bounds")
+        .replace(/тёмный кадр/gi, "dark frame")
+        .replace(/размытый кадр/gi, "blurry frame")
+        .replace(/нет файла/gi, "file missing")
+        .replace(/fps файла ([\d.]+)\s*(?:не равен|[≠!=]+)\s*(?:fps\s*)?плана ([\d.]+),?\s*Premiere пересчитает кадры/gi, "source $1 fps differs from plan $2 fps — NLE will conform")
+        .replace(/клип начинается с паузы ([\d.]+)\s*с/gi, "clip starts with $1s pause")
+        .replace(/клип заканчивается паузой ([\d.]+)\s*с/gi, "clip ends with $1s pause")
+        .replace(/(\d+)% клипа почти тишина/gi, "$1% of clip is near-silence")
+        .replace(/начало клипа сразу после джамп-кат на ([\d.]+)\s*с/gi, "clip starts right after jump cut at $1s")
+        .replace(/внутри клипа джамп-кат на ([\d.]+)\s*с/gi, "jump cut inside clip at $1s")
+        .replace(/у файла переменный fps, возможен сдвиг синхронизации; лучше сначала сконвертировать в постоянный/gi, "variable fps source — sync drift possible")
+        .replace(/в файле нет звука, audio=true ничего не даст/gi, "file has no audio track")
+        .replace(/дорожка ([^:]+): клипы накладываются, ([\d.–-]+) и ([\d.–-]+)/gi, "track $1: overlapping clips ($2 and $3)")
+        .replace(/файла ([\d.]+)/gi, "source $1")
+        .replace(/плана ([\d.]+)/gi, "plan $1")
+        .replace(/пересчитает кадры/gi, "will conform frames")
+        .replace(/ к\/с/g, " fps")
+        .replace(/ с(?=$|[\s.,;)])/g, "s");
+    };
     const items = [];
-    for (const m of rep?.errors || []) items.push(h("div", { class: "li e" }, icon("err", 15), h("span", {}, m)));
-    for (const m of rep?.warnings || []) items.push(h("div", { class: "li w" }, icon("warn", 15), h("span", {}, m)));
+    for (const m of rep?.errors || []) items.push(h("div", { class: "li e" }, icon("err", 15), h("span", {}, fmtPlanMsg(m))));
+    for (const m of rep?.warnings || []) items.push(h("div", { class: "li w" }, icon("warn", 15), h("span", {}, fmtPlanMsg(m))));
 
     const exportBtn = h("button", { class: "btn btn-primary", disabled: !lay.length }, icon("export", 16), t("pn_export_xml"));
     exportBtn.addEventListener("click", async () => {

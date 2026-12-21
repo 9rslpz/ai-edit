@@ -10,7 +10,7 @@ import { observeThumb } from "./thumbLoader.js";
 import { seekTo, setRange } from "./player.js";
 import { addClip } from "./plan.js";
 import { openAddModal } from "./modals.js";
-import { t, fmtTransition, fmtObj, fmtSound, fmtMotion, fmtScoreText } from "./i18n.js";
+import { t, fmtTransition, fmtObj, fmtSound, fmtMotion, fmtScoreText, fmtHitTitle } from "./i18n.js";
 
 const KIND = { all: ["mode_all", "search"], frame: ["mode_frame", "frame"], speech: ["mode_speech", "quote"], sound: ["mode_sound", "speaker"], object: ["mode_object", "box"], highlight: ["mode_highlight", "spark"] };
 let uid = 0;
@@ -44,7 +44,9 @@ function posBar(hit) {
 function noteFor(hit, turn) {
   if (hit.kind === "speech") return `«${hit.text.slice(0, 60)}»`;
   if (hit.kind === "highlight") return hit.parts.filter((p) => p.value > 0).slice(0, 2).map((p) => p.title).join(", ");
-  return [hit.title, turn.query].filter(Boolean).join(": ").slice(0, 70);
+  const lbl = fmtHitTitle(hit);
+  if (lbl && turn.query && lbl.toLowerCase() === turn.query.toLowerCase()) return lbl.slice(0, 70);
+  return [lbl, turn.query].filter(Boolean).join(": ").slice(0, 70);
 }
 
 function hitView(hit, turn) {
@@ -60,7 +62,7 @@ function hitView(hit, turn) {
   }
   const body = [
     h("div", { class: "top" },
-      h("span", { class: "title" }, hit.title || hit.shot_id || ""),
+      h("span", { class: "title" }, fmtHitTitle(hit)),
       h("span", { class: "range-t tc" }, `${fmtT(hit.start)} – ${fmtT(hit.end)}`),
       hit.weak && h("span", { class: "chip warn", title: t("weak_match") }, t("weak_match")),
       h("span", { class: "score" }, fmtScoreText(hit))),

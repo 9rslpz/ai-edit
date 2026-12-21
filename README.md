@@ -2,6 +2,10 @@
 
 Локальный анализ видео небольшими моделями. Разметка (речь, шоты, смысл кадров, звук, ритм, объекты, движение, громкость) складывается в индекс `data/index.sqlite` и читается двумя способами:
 
+[![VOLUMED 1080p60 Promo Demo](docs/promo-preview.jpg)](https://github.com/9rslpz/ai-edit/releases/download/v0.1.0/volumed-promo-1080p60.mp4)
+
+> **[Смотреть промо-ролик (1080p60, 78 с)](https://github.com/9rslpz/ai-edit/releases/download/v0.1.0/volumed-promo-1080p60.mp4)** · [Release v0.1.0](https://github.com/9rslpz/ai-edit/releases/tag/v0.1.0) · Лицензия: [MIT](LICENSE)
+
 - **VOLUMED** — приложение для Windows с окном в стиле современных ИИ-приложений: библиотека, поиск в чат-ленте, плеер, монтаж, экспорт в Premiere.
 - **MCP-сервер `video-index`** — те же данные текстом для Claude (Code и Desktop). Сервер от Claude не зависит: приложение работает само.
 
