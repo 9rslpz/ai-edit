@@ -10,3 +10,10 @@ __pycache__/
 .pytest_cache/
 *.lnk
 promo-video/
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.cursorrules
+.claude/
+docs/*SPEC*.md
+docs/DEVIATIONS.md
